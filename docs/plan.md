@@ -5,7 +5,7 @@ Bugs and tasks posted in Slack get missed. Build an agent that reads a test chan
 
 ## Decisions
 - Dry-run first: the agent posts a proposed issue in-thread, and an authorised ✅ creates it. Auto-create is a later flag.
-- Two throwaway repos under `nagarwal-code`. A wizard walks through the Slack app setup.
+- Three test repos under `saksham-ancilar` (`shopsy-mobile`, `shopsy-web`, `shopsy-backend`), registry keys `mobile`, `web`, `backend`. A wizard walks through the Slack app setup.
 - Evals first, then observability, then hooks and a custom MCP. No new tool installs.
 - Stack: Bolt (Socket Mode), Octokit, Groq `groq-sdk` (`openai/gpt-oss-20b`, one structured call for triage and draft; a smaller pre-filter only if evals justify it, see section 9), SQLite, Zod, Pino, Vitest.
 - Pipeline: receive → dedupe → triage → draft → propose in-thread → authorised ✅ → create issue + assign → reply with URL.
@@ -171,14 +171,14 @@ A dropped reply increments a `reply_in_known_thread` counter, including replies 
 
 ### Deployment, credentials, observability
 - **Deployment:** a single process on the laptop with a lock file that refuses a second instance. On startup it calls `conversations.history` from the last stored `message_ts` and feeds missed messages through the same persist-then-process path. Hosting comes after the eval gate passes.
-- **Credential:** a fine-grained PAT limited to the two scratch repos, with Issues read/write and Metadata read. Reconciliation's author filter is the operator's login, and the marker still disambiguates.
+- **Credential:** a fine-grained PAT limited to the three Shopsy test repos, with Issues read/write and Metadata read. Reconciliation's author filter is the operator's login, and the marker still disambiguates.
 - **Observability:** every log line carries the item key and state. Every model call logs model, tokens in and out, latency and estimated cost. A thread note announces a parked item. `npm run items -- --parked` lists parked items with reason and age. A daily token ceiling, a config value checked before each model call, pauses calls and logs loudly.
 
 ## Build order (unchanged)
 1. Scaffold: TS, Vitest, Pino, Zod, a git commit and a GitHub remote. Add `GLOSSARY.md`, with exact vs fuzzy duplicate defined.
 2. Eval harness and dataset (section 6).
 3. Triage module (one LLM call), tuned against the evals. Try a smaller pre-filter model only if the evals show a recall match and a real cost or latency win.
-4. Registry plus the Octokit client against the throwaway repos.
+4. Registry plus the Octokit client against the throwaway repos. Uses `@octokit/rest` (no retry plugin), because the `octokit` meta package bundles auto-retry that would re-POST a create on a 5xx. Live check via `npm run github:smoke`, run by hand only.
 5. SQLite schema, the state machine, idempotency (section 2) and exact duplicates.
 6. Bolt wiring, the dry-run proposal, the allowlisted ✅ and the concurrent-approval CAS. Verify Bolt's ack behaviour here.
 7. Failure handling: crash recovery, reconciliation, `needs_human` with the operator command, and the startup catch-up.
@@ -214,7 +214,7 @@ Every test asserts the number of `createIssue` calls.
 ## Verification
 - `vitest` passes, including the fault-injection tests.
 - The eval runner reports the section 6 metrics and the gate passes.
-- An end-to-end manual test against the two scratch repos: propose, an unauthorised ✅ is ignored, two authorised ✅ at once create one issue, and killing the process mid-flow and restarting still ends with one issue and one reply.
+- An end-to-end manual test against the three Shopsy test repos: propose, an unauthorised ✅ is ignored, two authorised ✅ at once create one issue, and killing the process mid-flow and restarting still ends with one issue and one reply.
 
 ## Open items
 - Commenting on the existing issue for replies in a ticketed thread: later, approver-gated (v1 drops them, section 9).
