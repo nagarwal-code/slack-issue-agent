@@ -17,3 +17,5 @@
 - **Channel allowlist**: `channels` in validated config. Messages from any other channel are dropped before any write (`channel_not_allowed`).
 - **Catch-up**: on startup, `conversations.history` from the last stored `message_ts`, fed through the normal persist-then-process path. Idempotent via `channel_id + message_ts`.
 - **Resolve action**: the only exit from `needs_human`, via `npm run items -- resolve <item>`: `--adopt <n>`, `--confirm-absent` (once per item) or `--drop`. Runs in a CAS with an audit row.
+- **Registry**: `registry.json`, project key to `{owner, repo, assignee, description}`. The only source of repo, owner and assignee; the model sees keys and descriptions only.
+- **Slack-ref marker**: `<!-- slack-ref:{channel_id}:{message_ts} -->`, the last line of every issue body. Reconciliation reads it from the last line only, so a marker typed into a Slack message cannot be mistaken for ours.
