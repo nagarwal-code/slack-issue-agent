@@ -1,6 +1,6 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { acquireLock } from "../src/lifecycle/lock.js";
 
@@ -30,6 +30,22 @@ describe("acquireLock (single instance, plan section 9)", () => {
     const lock = acquireLock(p, { pid: 222, isAlive: () => false });
     expect(readFileSync(p, "utf8").trim()).toBe("222");
     lock.release();
+  });
+
+  it("never leaves a half-written lock: the file appears with its pid already in it", () => {
+    const p = lockPath();
+    acquireLock(p, { pid: 111, isAlive: () => true });
+    // a second starter reading at any moment sees a whole pid, so an empty file is never mistaken for a stale one
+    expect(readFileSync(p, "utf8")).toBe("111\n");
+    expect(() => acquireLock(p, { pid: 222, isAlive: () => true })).toThrow(/already running/);
+    expect(readFileSync(p, "utf8")).toBe("111\n");
+  });
+
+  it("leaves no temp files behind", () => {
+    const p = lockPath();
+    const lock = acquireLock(p, { pid: 111, isAlive: () => false });
+    lock.release();
+    expect(readdirSync(dirname(p))).toEqual([]);
   });
 
   it("replaces an unreadable lock file rather than refusing forever", () => {

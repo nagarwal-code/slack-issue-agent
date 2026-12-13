@@ -16,7 +16,7 @@ import { loadSettings } from "./slack/settings.js";
 import { dbPath, openStore } from "./store/store.js";
 import { createTriager, newClient } from "./triage/triage.js";
 
-const CATCHUP_MAX = 200; // messages per channel read at startup
+const CATCHUP_MAX = 1000; // messages per channel fed at startup; more is logged as dropped
 
 async function main() {
   process.umask(0o077); // the database holds message text: owner-only files
@@ -53,14 +53,8 @@ async function main() {
     triage: createTriager({ client: newClient(), registry: registryDescriptions(registry) }),
     github: createGitHub({ token: config.githubToken }),
   };
-  await app.start();
-
-  // Startup order (plan section 9): catch up on what was missed, then recover stuck items, then sweep on a timer.
-  const caught = await catchUp(deps, { max: CATCHUP_MAX });
-  await sweepOnce(deps, { startup: true });
-  const sweeper = startSweeper(() => sweepOnce(deps), SWEEP_INTERVAL_MS, logger);
-  logger.info({ channels: settings.channels.length, approvers: settings.approvers.length, caughtUp: caught.fed }, "slack agent running");
-
+  const startupBefore = Date.now(); // items older than this predate the process: no live handler holds them
+  let sweeper: ReturnType<typeof startSweeper> | undefined;
   let closing = false;
   const shutdown = async (signal: string) => {
     if (closing) return;
@@ -68,7 +62,7 @@ async function main() {
     logger.info({ signal }, "shutting down");
     const force = setTimeout(() => process.exit(1), 25_000); // never hang on a stuck job
     try {
-      await sweeper.stop();
+      await sweeper?.stop();
       await app.stop(); // disconnects the socket and waits for in-flight jobs
       store.close();
       lock.release();
@@ -79,8 +73,16 @@ async function main() {
       process.exit(1);
     }
   };
+  // Registered before catch-up, which can take a while after a long outage.
   process.on("SIGINT", () => void shutdown("SIGINT"));
   process.on("SIGTERM", () => void shutdown("SIGTERM"));
+  await app.start();
+
+  // Startup order (plan section 9): catch up on what was missed, then recover stuck items, then sweep on a timer.
+  const caught = await catchUp(deps, { max: CATCHUP_MAX });
+  await sweepOnce(deps, { startupBefore });
+  sweeper = startSweeper(() => sweepOnce(deps), SWEEP_INTERVAL_MS, logger);
+  logger.info({ channels: settings.channels.length, approvers: settings.approvers.length, caughtUp: caught.fed }, "slack agent running");
 }
 
 main().catch((e) => {

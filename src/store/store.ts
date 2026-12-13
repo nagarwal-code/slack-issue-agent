@@ -53,7 +53,7 @@ export type IngestResult =
 const PATCHABLE = [
   "triage_json", "project", "kind", "issue_title", "issue_body", "proposal_ts", "approved_by", "creating_started_at",
   "issue_number", "issue_url", "reply_ts", "attempts", "last_error", "next_attempt_at", "lease_until",
-  "create_attempts", "reconcile_clean", "last_reconcile_at", "creator_login", "first_create_at", "target_repo", "outages",
+  "create_attempts", "reconcile_clean", "last_reconcile_at", "creator_login", "first_create_at", "target_repo", "outages", "created_at",
 ] as const;
 // Extra conditions a CAS can carry: the counters its caller decided on. A caller working from a stale read loses.
 export type Expect = Partial<Pick<Item, "create_attempts" | "reconcile_clean">>;
@@ -133,8 +133,10 @@ export function openStore(path: string, { now = Date.now }: { now?: () => number
       if (!canTransition(a.from, a.to)) throw new Error(`illegal transition ${a.from} -> ${a.to}`);
       if (a.from === "needs_human") throw new Error("needs_human is left only through store.resolve (the operator command)");
       const cols = PATCHABLE.filter((c) => a.patch?.[c] !== undefined);
+      // A state change is progress: retry bookkeeping from the old state must not count against the next one.
+      const reset = (["next_attempt_at", "attempts", "outages", "last_error"] as const).filter((c) => !cols.includes(c));
       const exp = EXPECTABLE.filter((c) => a.expect?.[c] !== undefined);
-      const sql = `UPDATE items SET state = :to, updated_at = :at${cols.map((c) => `, ${c} = :${c}`).join("")} WHERE id = :id AND state = :from${exp.map((c) => ` AND ${c} = :x_${c}`).join("")}`;
+      const sql = `UPDATE items SET state = :to, updated_at = :at${cols.map((c) => `, ${c} = :${c}`).join("")}${reset.map((c) => `, ${c} = ${c === "attempts" || c === "outages" ? "0" : "NULL"}`).join("")} WHERE id = :id AND state = :from${exp.map((c) => ` AND ${c} = :x_${c}`).join("")}`;
       return tx(() => {
         if (a.event && !recordInTx(a.event)) return "event_seen";
         const params: Record<string, string | number | null> = { to: a.to, at: now(), id: a.id, from: a.from };
@@ -194,7 +196,8 @@ export function openStore(path: string, { now = Date.now }: { now?: () => number
           const used = prepared("SELECT COUNT(*) AS n FROM audit WHERE item_id = :id AND action = 'confirm_absent'").get({ id: a.id }) as { n: number };
           if (Number(used.n) > 0) return { ok: false as const, reason: "confirm_absent_already_used" as const };
           to = "approved";
-          patch = { approved_by: `operator:${actor}`, reconcile_clean: 0, last_reconcile_at: null, next_attempt_at: null };
+          // The operator restarts the item: failure accounting and the 24h clock start again, or it would be parked at once.
+          patch = { approved_by: `operator:${actor}`, reconcile_clean: 0, last_reconcile_at: null, next_attempt_at: null, attempts: 0, outages: 0, created_at: now() };
         }
         const cols = PATCHABLE.filter((c) => patch[c] !== undefined);
         const sql = `UPDATE items SET state = :to, updated_at = :at${cols.map((c) => `, ${c} = :${c}`).join("")} WHERE id = :id AND state = 'needs_human'`;

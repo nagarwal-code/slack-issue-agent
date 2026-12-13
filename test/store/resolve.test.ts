@@ -44,6 +44,15 @@ describe("resolve: the only way out of needs_human (plan section 4)", () => {
     expect(store.getItem(id)?.state).toBe("needs_human");
   });
 
+  it("confirm_absent restarts the failure accounting and the 24h clock, so the item is not parked again at once", () => {
+    let t = 1_000;
+    const store = openStore(tempDbPath(), { now: () => t });
+    const id = parked(store, { attempts: 4, outages: 7, next_attempt_at: 5 });
+    t = 5 * 24 * 3_600_000;
+    store.resolve({ id, action: "confirm_absent", ...who });
+    expect(store.getItem(id)).toMatchObject({ attempts: 0, outages: 0, next_attempt_at: null, created_at: t });
+  });
+
   it("confirm_absent is refused when an issue number is stored", () => {
     const store = openStore(tempDbPath());
     const id = parked(store, { issue_number: 5, issue_url: "https://github.com/o/r/issues/5" });

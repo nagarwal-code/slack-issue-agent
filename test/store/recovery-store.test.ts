@@ -68,6 +68,16 @@ describe("update (a guarded in-place write)", () => {
     expect(store.getItem(id)?.attempts).toBe(0);
   });
 
+  it("a transition clears the retry bookkeeping unless the patch sets it", () => {
+    const store = openStore(tempDbPath());
+    const id = approvedItem(store);
+    store.update({ id, state: "approved", patch: { attempts: 3, outages: 2, next_attempt_at: 99, last_error: "outage:x" } });
+    store.transition({ id, from: "approved", to: "issue_creating", patch: { creating_started_at: 1 } });
+    expect(store.getItem(id)).toMatchObject({ attempts: 0, outages: 0, next_attempt_at: null, last_error: null });
+    store.transition({ id, from: "issue_creating", to: "needs_human", patch: { attempts: 5, last_error: "retry_limit" } });
+    expect(store.getItem(id)).toMatchObject({ attempts: 5, last_error: "retry_limit" });
+  });
+
   it("writes null to clear a column", () => {
     const store = openStore(tempDbPath());
     const id = approvedItem(store);

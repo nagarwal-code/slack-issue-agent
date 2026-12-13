@@ -3,22 +3,22 @@ import { fileIssue, note, postProposal, proposeItem, processItem, replyIssue, ty
 import { BACKOFF_BASE_MS, BACKOFF_CAP_MS, EXPIRY_MS, GIVE_UP_MS, LEASE_MS, MAX_COUNTED_FAILURES, STALE_MS } from "./config.js";
 import { reconcileItem } from "./reconcile.js";
 
-type Opts = { startup?: boolean; random?: () => number };
+// startupBefore: at startup, items last touched before this moment predate the process, so no live handler holds them.
+type Opts = { startupBefore?: number; random?: () => number };
 type Accounted = "received" | "classified" | "proposal_posting" | "approved" | "issue_created";
 const ACCOUNTED: readonly string[] = ["received", "classified", "proposal_posting", "approved", "issue_created"];
 
 /**
  * One sweeper pass (plan section 3). It only resumes work through the paths that already hold the safeguards:
  * `fileIssue` (the approved -> issue_creating CAS), `reconcileItem` and `replyIssue`. It never calls createIssue itself.
- * Each item is leased first, so the sweeper never works on an item a live worker holds. At startup nothing live exists in
- * this process, so the "stale" wait is skipped.
+ * Each item is leased first, so the sweeper never works on an item a live worker holds.
  */
-export async function sweepOnce(d: Deps, { startup = false, random = Math.random }: Opts = {}): Promise<void> {
+export async function sweepOnce(d: Deps, { startupBefore, random = Math.random }: Opts = {}): Promise<void> {
   const now = (d.now ?? Date.now)();
   for (const item of d.store.listSweepable(now)) {
     if (!d.store.claim({ id: item.id, state: item.state, now, until: now + LEASE_MS })) continue;
     try {
-      await recover(d, item, now, startup, random);
+      await recover(d, item, now, startupBefore, random);
     } catch (e) {
       d.log.error({ reason: "sweep_item_failed", itemId: item.id, err: String(e) });
       if (ACCOUNTED.includes(item.state)) account(d, item.id, item.state as Accounted, now, random, "outage");
@@ -28,9 +28,11 @@ export async function sweepOnce(d: Deps, { startup = false, random = Math.random
   }
 }
 
-async function recover(d: Deps, item: Item, now: number, startup: boolean, random: () => number): Promise<void> {
+async function recover(d: Deps, item: Item, now: number, startupBefore: number | undefined, random: () => number): Promise<void> {
   // Idle: no live handler is still working on it (stale), or a backoff we scheduled has come due.
-  const idle = startup || item.next_attempt_at !== null || now - item.updated_at >= STALE_MS;
+  const idle = (startupBefore !== undefined && item.updated_at < startupBefore) || item.next_attempt_at !== null || now - item.updated_at >= STALE_MS;
+  // Forget the last failure before trying again: whatever is recorded afterwards is this attempt's.
+  if (idle && ACCOUNTED.includes(item.state)) d.store.update({ id: item.id, state: item.state, patch: { last_error: null } });
   switch (item.state) {
     case "proposed":
       if (now - item.updated_at >= EXPIRY_MS) d.store.transition({ id: item.id, from: "proposed", to: "expired" });

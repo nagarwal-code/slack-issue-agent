@@ -18,12 +18,16 @@ export async function catchUp(d: Deps, { max }: { max: number }): Promise<{ fed:
     }
     let messages;
     try {
-      messages = await d.slack.history({ channel, oldest, max });
+      messages = await d.slack.history({ channel, oldest });
     } catch (e) {
       d.log.error({ reason: "catchup_failed", channel, err: String(e) });
       continue;
     }
-    if (messages.length >= max) d.log.info({ reason: "catchup_capped", channel, max });
+    // Oldest first, so what is fed is contiguous with what we had. The rest is left behind and logged, never silently.
+    if (messages.length > max) {
+      d.log.info({ reason: "catchup_capped", channel, max, dropped: messages.length - max });
+      messages = messages.slice(0, max);
+    }
     for (const m of messages) {
       const job = persist(d, {
         event_id: `catchup:${channel}:${m.ts}`,

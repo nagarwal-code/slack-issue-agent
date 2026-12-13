@@ -7,8 +7,8 @@ export type SlackApi = {
   threadMessages(a: { channel: string; thread_ts: string }): Promise<{ ts: string; user?: string; text?: string }[]>;
   // Reactions on one message, so an approval made before the proposal's ts was stored can still be applied.
   reactionsOn(a: { channel: string; ts: string }): Promise<{ name: string; users: string[] }[]>;
-  // Channel messages newer than `oldest` (exclusive), oldest first, for the startup catch-up. Capped by `max`.
-  history(a: { channel: string; oldest: string; max: number }): Promise<{ ts: string; user?: string; text?: string; thread_ts?: string; subtype?: string; bot_id?: string }[]>;
+  // ALL channel messages newer than `oldest` (exclusive), oldest first, for the startup catch-up (a page cap guards runaway reads).
+  history(a: { channel: string; oldest: string }): Promise<{ ts: string; user?: string; text?: string; thread_ts?: string; subtype?: string; bot_id?: string }[]>;
 };
 
 export const slackApiFrom = (client: App["client"]): SlackApi => ({
@@ -24,16 +24,17 @@ export const slackApiFrom = (client: App["client"]): SlackApi => ({
     const m = res.message as { reactions?: { name?: string; users?: string[] }[] } | undefined;
     return (m?.reactions ?? []).map((r) => ({ name: r.name ?? "", users: r.users ?? [] }));
   },
-  async history({ channel, oldest, max }) {
+  async history({ channel, oldest }) {
     const out: Awaited<ReturnType<SlackApi["history"]>> = [];
     let cursor: string | undefined;
+    let pages = 0;
     do {
       const res = await client.conversations.history({ channel, oldest, inclusive: false, limit: 200, cursor });
       if (!res.ok) throw new Error("conversations.history failed");
       for (const m of res.messages ?? []) if (m.ts) out.push({ ts: m.ts, user: m.user, text: m.text, thread_ts: m.thread_ts, subtype: m.subtype, bot_id: m.bot_id });
       cursor = res.response_metadata?.next_cursor || undefined;
-    } while (cursor && out.length < max);
-    return out.sort((a, b) => Number(a.ts) - Number(b.ts)).slice(0, max); // conversations.history is newest first
+    } while (cursor && ++pages < 50);
+    return out.sort((a, b) => Number(a.ts) - Number(b.ts)); // conversations.history is newest first
   },
   async threadMessages({ channel, thread_ts }) {
     const out: { ts: string; user?: string; text?: string }[] = [];

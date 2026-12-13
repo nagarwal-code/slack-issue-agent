@@ -10,8 +10,8 @@ export function fakeSlack(opts: { failOn?: (text: string) => boolean; failReacti
       if (opts.failReactions) throw new Error("slack down");
       return reactions.get(`${channel}|${ts}`) ?? [];
     },
-    async history({ channel, oldest, max }) {
-      return channelHistory.filter((m) => m.channel === channel && Number(m.ts) > Number(oldest)).sort((a, b) => Number(a.ts) - Number(b.ts)).slice(0, max);
+    async history({ channel, oldest }) {
+      return channelHistory.filter((m) => m.channel === channel && Number(m.ts) > Number(oldest)).sort((a, b) => Number(a.ts) - Number(b.ts));
     },
     async threadMessages({ channel, thread_ts }) {
       return posts.filter((p) => p.channel === channel && p.thread_ts === thread_ts).map((p) => ({ ts: p.ts, user: BOT, text: p.text }));

@@ -39,11 +39,24 @@ describe("sweepOnce: received and classified", () => {
     expect(calls).toBe(0);
   });
 
-  it("at startup nothing live exists, so even a fresh item is recovered", async () => {
+  it("at startup, items from before this process started are recovered at once", async () => {
     const w = world();
     const id = received(w);
-    await sweepOnce(w.deps, { ...noJitter, startup: true });
+    w.clock.t += 1000;
+    await sweepOnce(w.deps, { ...noJitter, startupBefore: w.clock.t });
     expect(state(w, id)).toBe("proposed");
+  });
+
+  it("at startup, an item that arrived after this process started is left to its live handler", async () => {
+    let calls = 0;
+    const w = world();
+    w.deps.triage = async () => { calls++; return output(); };
+    const startedAt = w.clock.t;
+    w.clock.t += 5000;
+    const id = received(w); // a live message, its job already running elsewhere
+    await sweepOnce(w.deps, { ...noJitter, startupBefore: startedAt });
+    expect(state(w, id)).toBe("received");
+    expect(calls).toBe(0);
   });
 
   it("resumes a classified item from its stored triage without calling the model again", async () => {
@@ -237,6 +250,29 @@ describe("failure accounting (plan section 9)", () => {
     w.clock.t += 25_000;
     await sweepOnce(w.deps, noJitter);
     expect(state(w, id)).toBe("proposed");
+  });
+
+  it("counters and the backoff reset when an item makes progress, so a later state starts clean", async () => {
+    let fail = 4;
+    const w = world();
+    w.deps.triage = async () => { if (fail-- > 0) throw new TriageFailed("timeout"); return output(); };
+    const id = received(w);
+    for (let i = 0; i < 5; i++) {
+      w.clock.t = Math.max(w.clock.t, w.store.getItem(id)!.next_attempt_at ?? 0) + 61_000;
+      await sweepOnce(w.deps, noJitter);
+    }
+    expect(state(w, id)).toBe("proposed");
+    expect(w.store.getItem(id)).toMatchObject({ attempts: 0, outages: 0, next_attempt_at: null, last_error: null });
+  });
+
+  it("a stall that recorded no error is an outage, never counted against the item by an old error", async () => {
+    const w = world();
+    const id = received(w);
+    w.store.update({ id, state: "received", patch: { last_error: "error:old", attempts: 0 } });
+    w.deps.triage = async () => { throw new TriageFailed("timeout"); };
+    w.clock.t += 61_000;
+    await sweepOnce(w.deps, noJitter);
+    expect(w.store.getItem(id)).toMatchObject({ attempts: 0, outages: 1 });
   });
 
   it("backoff doubles and is capped at 15 minutes", async () => {
