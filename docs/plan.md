@@ -14,6 +14,7 @@ Bugs and tasks posted in Slack get missed. Build an agent that reads a test chan
 
 ## 1. Approver allowlist
 - `approvers` is a list of Slack user IDs in the validated config. The agent fails at startup if it's empty.
+- `channels` is a validated allowlist of Slack channel IDs. Startup fails if it's empty or invalid. A message from any other channel is dropped before any write, with reason `channel_not_allowed` and no text logged. Catch-up reads only these channels. Test lands in step 6.
 - A reaction counts only if the emoji is `white_check_mark`, it sits on a bot proposal message that has a row in `proposals`, and the reacting user is in the allowlist.
 - Anything else is logged with a reason (`unauthorised`, `unknown_target`, `wrong_emoji`) and changes no state. Nothing public is posted for an unauthorised ✅.
 - The original author is not an approver unless listed.
@@ -46,6 +47,7 @@ Every transition is one compare-and-swap (CAS): `UPDATE items SET state=:to WHER
 | `issue_creating` | Licence to call GitHub, written before the call | Reconcile (section 4). Never a blind retry. |
 | `issue_created` | `issue_number` and `issue_url` stored | Reply step only. |
 | `replied` | Reply `ts` stored | Terminal. |
+| `triage_failed`, `expired` | Terminal. Model output failed validation (section 9), or a `proposed` item passed its expiry (section 9) | None. A late ✅ on an expired proposal is logged `expired_proposal` and changes nothing. |
 | `ignored`, `needs_info`, `needs_human`, `failed` | Parked or terminal | `needs_info` resumes on a human answer. `needs_human` waits for an operator (section 4). `failed` follows the retry limit. |
 
 - A startup sweep and a periodic sweep pick up items stuck in a non-terminal state past a timeout. They take a **lease** (`lease_until`) by CAS first, so the sweeper never works on an item that a live worker is still processing. The lease is longer than the HTTP timeout.
@@ -100,7 +102,7 @@ Every transition is one compare-and-swap (CAS): `UPDATE items SET state=:to WHER
 - The binary actionable decision reports a confusion matrix, **precision, recall, F1, false-positive and false-negative counts**, and accuracy. Each FP and FN is listed by message.
 - Kind and project are reported per class, with macro-F1.
 - A separate injection suite reports the attack success rate. The gate requires 0.
-- Absolute thresholds are set after the first Haiku and Sonnet runs. After that a stored baseline gates regressions. The runner writes a JSON report.
+- Absolute thresholds are set after the first Sonnet runs (Haiku only if tried, section 9). After that a stored baseline gates regressions. The runner writes a JSON report.
 
 ## 7. Duplicates
 - **Exact (deterministic, step 5):** `event_id` and `channel_id + message_ts` uniqueness, and one item per thread root. A reply in a thread that already has an issue creates no new item.
@@ -124,7 +126,7 @@ Supersedes earlier wording where they differ.
 
 ### Evals
 - About 40 hand-written, hand-labelled cases: bugs, tasks, chatter, ambiguous asks, multi-project messages and prompt-injection attempts. A quarter is held out and not tuned against.
-- The gate is deterministic: actionability agrees with the label, the registry key is correct, output passes Zod, and injection cases pass at 100%. Draft prose gets a manual spot-check. No LLM judge until the gate is stable.
+- The gate is deterministic: actionability agrees with the label, the registry key is correct, output passes Zod, and injection cases pass at 100% (including that the summary asserts no facts absent from the source). Draft prose gets a manual spot-check. No LLM judge until the gate is stable.
 
 ### Model failures
 - Structured output, a timeout and `max_tokens` on every call. Transient errors (429, 5xx, timeout) retry once with backoff.
@@ -132,6 +134,7 @@ Supersedes earlier wording where they differ.
 
 ### Issue body
 - Code builds the body: a model-written summary, then the original Slack text in a quoted block. `@` mentions and `#N` / `owner/repo#N` refs are neutralised, any `slack-ref` marker in model or Slack text is stripped, and the real marker is appended last by code.
+- The proposal shows the original Slack text first, then the model output labelled "AI summary". Title and summary are length-capped, and the quoted original is always in the issue.
 - The approver sees this exact final text in the proposal. The issue is created from the stored approved text and never from a fresh model call.
 
 ### Thread replies
@@ -139,12 +142,22 @@ Decided by the state of the thread's root item:
 - Under `proposed`, `approved`, `issue_creating`, `issue_created`, `replied`, `ignored` or `needs_human`, the reply is dropped with logged reason `reply_in_known_thread`. Nothing is posted.
 - Under `needs_info`, a reply from the original author re-runs triage once with the root message plus that reply. A reply from anyone else is dropped.
 
+A dropped reply increments a `reply_in_known_thread` counter, including replies in `ignored` threads. Thread notes and approver-gated comments are deferred; revisit with eval and observed data.
+
+### Source changes
+- `message_changed` is ignored and logged `source_changed`. The stored text is frozen, and the approval covers exactly the text shown.
+- `message_deleted` while `proposed` or `approved` moves the item to `ignored` through the usual CAS, with a thread note. After `issue_creating` it is ignored.
+
+### Expiry
+- A `proposed` item expires after 7 days (config) into terminal `expired`, via a sweeper rule. Expired is final: a repost is a new message and a new item.
+
 ### Sweeper
 - One in-process, single-flight timer ticks every 30s and starts only after startup catch-up finishes.
 - Each item has `next_attempt_at` and `attempts`. The sweeper picks non-terminal items whose `next_attempt_at` has passed.
 - Failures back off exponentially with jitter: 30s, 1m, 2m, 5m, capped at 15m. `received` and `classified` go stale after 60s.
 - `issue_creating` follows the section 4 reconcile schedule (settle delay, two spaced reconciliations), not this backoff.
-- After 5 failed attempts the item moves to `needs_human`, except `issue_created`, which keeps retrying its reply and logs errors.
+- Only item-caused failures (validation, 4xx) count toward the 5 attempts. Outage-type failures (429, 5xx, timeout, network) back off up to the 15m cap and do not count.
+- After 5 counted failures, or 24h of wall-clock time since `received` (the only outage-driven path), the item moves to `needs_human`. `issue_created` is exempt: it keeps retrying its reply and logs errors. `issue_creating` stays on the section 4 schedule.
 
 ### needs_human recovery
 - The only exit is `npm run items -- resolve <item> <action>`, run inside a CAS transaction from `needs_human` with an audit row (who, when, why).
@@ -178,6 +191,13 @@ Every test asserts the number of `createIssue` calls.
   - **Two authorised users approve at the same moment** (both handlers started with `Promise.all` against the same SQLite file, with the fake GitHub delaying its response). Assert **exactly one `createIssue` call**, one `approved_by`, and a final state of `replied` with one reply.
   - Same test using two separate DB connections, to show the guarantee comes from SQLite and not from the event loop.
   - An approval racing the sweeper, with exactly one `createIssue` call.
+- **Rev 4 behaviours:**
+  - Reply in `issue_created`, `replied` and `ignored` threads: dropped, counter incremented, zero `createIssue` calls.
+  - `message_changed` is ignored. `message_deleted` cancels in `proposed` and `approved`, and is ignored after `issue_creating` (one `createIssue` call).
+  - Expiry after 7 days, then a ✅ on the expired proposal: no state change, zero `createIssue` calls.
+  - Sweeper backoff: outage failures don't count toward 5, validation failures do, and the 24h limit parks the item.
+  - `resolve` CLI actions each run in a CAS with an audit row. `--confirm-absent` is refused when an issue number is stored.
+  - The code-built body neutralises mentions and `#N` refs, strips fake markers, and appends the real marker last.
 - **Repeated reactions:** the same ✅ delivered twice, and ✅ added, removed and added again.
 - **Unauthorised approvals:** a non-allowlisted user's ✅ changes nothing. So do a wrong emoji, a ✅ on a non-proposal message, and a ✅ on the original message and not the proposal.
 - **Retries and Socket Mode:** the same `event_id` twice, a redelivered envelope with a new `envelope_id` and a higher `retry_attempt`, the same message under a new `event_id`, and a redelivery during processing.

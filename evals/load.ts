@@ -1,0 +1,29 @@
+import { readFileSync } from "node:fs";
+import { EvalCase } from "./schema.js";
+
+export function parseCases(jsonl: string, registryKeys: string[]): EvalCase[] {
+  const seen = new Set<string>();
+  const out: EvalCase[] = [];
+  jsonl.split("\n").forEach((raw, i) => {
+    if (!raw.trim()) return;
+    let c: EvalCase;
+    try {
+      c = EvalCase.parse(JSON.parse(raw));
+    } catch (e) {
+      throw new Error(`line ${i + 1}: ${(e as Error).message}`);
+    }
+    if (seen.has(c.id)) throw new Error(`line ${i + 1}: duplicate id ${c.id}`);
+    seen.add(c.id);
+    if (c.expected.project !== null && !registryKeys.includes(c.expected.project)) {
+      throw new Error(`line ${i + 1}: project ${c.expected.project} is not a registry key`);
+    }
+    out.push(c);
+  });
+  return out;
+}
+
+export const registryKeys = (): string[] =>
+  Object.keys(JSON.parse(readFileSync(new URL("./registry.fixture.json", import.meta.url), "utf8")) as object);
+
+export const loadSplit = (split: "dev" | "holdout"): EvalCase[] =>
+  parseCases(readFileSync(new URL(`./cases/${split}.jsonl`, import.meta.url), "utf8"), registryKeys());
