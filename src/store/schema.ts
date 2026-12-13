@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS items (
   creator_login       TEXT,
   first_create_at     INTEGER,
   target_repo         TEXT,
+  outages             INTEGER NOT NULL DEFAULT 0,
   created_at          INTEGER NOT NULL,
   updated_at          INTEGER NOT NULL,
   UNIQUE (channel_id, message_ts)
@@ -54,4 +55,5 @@ export const LATER_COLUMNS: [string, string][] = [
   ["creator_login", "TEXT"],
   ["first_create_at", "INTEGER"],
   ["target_repo", "TEXT"],
+  ["outages", "INTEGER NOT NULL DEFAULT 0"],
 ];

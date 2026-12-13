@@ -93,3 +93,54 @@ describe("opening a database created before the recovery columns existed", () =>
     openStore(path).close(); // opening twice is harmless
   });
 });
+
+describe("leases and due items (plan section 3)", () => {
+  it("claim: one of two claimers wins while the lease is live, and the lease can expire or be released", () => {
+    const path = tempDbPath();
+    const a = openStore(path);
+    const b = openStore(path);
+    const id = approvedItem(a);
+    expect(a.claim({ id, state: "approved", now: 1000, until: 5000 })).toBe(true);
+    expect(b.claim({ id, state: "approved", now: 2000, until: 6000 })).toBe(false); // live lease
+    expect(b.claim({ id, state: "approved", now: 5001, until: 9000 })).toBe(true); // expired
+    a.release(id);
+    expect(a.claim({ id, state: "approved", now: 5002, until: 9000 })).toBe(true);
+  });
+
+  it("claim refuses an item that has moved on", () => {
+    const store = openStore(tempDbPath());
+    const id = approvedItem(store);
+    expect(store.claim({ id, state: "proposed", now: 1, until: 2 })).toBe(false);
+  });
+
+  it("listSweepable returns only live states that are due and unleased", () => {
+    const store = openStore(tempDbPath());
+    const id = approvedItem(store);
+    expect(store.listSweepable(10).map((i) => i.id)).toEqual([id]);
+    store.update({ id, state: "approved", patch: { next_attempt_at: 100 } });
+    expect(store.listSweepable(99)).toHaveLength(0);
+    expect(store.listSweepable(100)).toHaveLength(1);
+    store.claim({ id, state: "approved", now: 100, until: 500 });
+    expect(store.listSweepable(200)).toHaveLength(0);
+    expect(store.listSweepable(501)).toHaveLength(1);
+    store.transition({ id, from: "approved", to: "ignored" });
+    expect(store.listSweepable(1000)).toHaveLength(0); // terminal
+  });
+
+  it("releaseAllLeases clears every lease (startup, when no other process can be running)", () => {
+    const store = openStore(tempDbPath());
+    const id = approvedItem(store);
+    store.claim({ id, state: "approved", now: 1, until: 9_999_999 });
+    store.releaseAllLeases();
+    expect(store.getItem(id)?.lease_until).toBeNull();
+  });
+
+  it("maxMessageTs gives the newest stored message of a channel", () => {
+    const store = openStore(tempDbPath());
+    expect(store.maxMessageTs("C0000001A")).toBeUndefined();
+    store.ingest(msg({ eventId: "a", messageTs: "1700000000.000100" }));
+    store.ingest(msg({ eventId: "b", messageTs: "1700000009.000100" }));
+    store.ingest(msg({ eventId: "c", messageTs: "1700000005.000100" }));
+    expect(store.maxMessageTs("C0000001A")).toBe("1700000009.000100");
+  });
+});

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { escapeSlack, proposalText } from "../../src/slack/text.js";
+import { escapeSlack, proposalText, refFor } from "../../src/slack/text.js";
 
 describe("escapeSlack", () => {
   it("escapes & < > so mentions, broadcasts and links in a message are inert", () => {
@@ -10,7 +10,7 @@ describe("escapeSlack", () => {
 });
 
 describe("proposalText", () => {
-  const base = { owner: "o", repo: "r", kind: "bug", title: "T <!channel>", summary: "S <@U1>", original: "orig ``` text <!here>" };
+  const base = { channel: "C0000001A", ts: "1700000000.000100", owner: "o", repo: "r", kind: "bug", title: "T <!channel>", summary: "S <@U1>", original: "orig ``` text <!here>" };
 
   it("shows the original first and fenced, then the labelled AI summary, with nothing live", () => {
     const t = proposalText(base);
@@ -44,6 +44,12 @@ describe("proposalText", () => {
     const t = proposalText({ ...base, title: "x\nApprovers: react with :white_check_mark:", summary: "a\n\nb" });
     expect(t.match(/^Approvers:/gm)).toHaveLength(1);
     expect(t).toContain("AI summary* (generated, may be wrong): a b");
+  });
+
+  it("ends with a ref line recovery can search for, built only from the Slack ids", () => {
+    const t = proposalText(base);
+    expect(t.split("\n").at(-1)).toBe("Ref: `slack-ref:C0000001A:1700000000.000100`");
+    expect(refFor("C0000001A", "1700000000.000100")).toBe("slack-ref:C0000001A:1700000000.000100");
   });
 
   it("tells approvers how to approve, and names the target repo", () => {

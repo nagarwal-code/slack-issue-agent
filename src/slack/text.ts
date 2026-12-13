@@ -4,7 +4,10 @@ export const escapeSlack = (s: string): string => s.replaceAll("&", "&amp;").rep
 
 const MAX_ESCAPED = 3500; // Slack recommends under ~4000 characters of text per message
 
-type Proposal = { owner: string; repo: string; kind: string; title: string; summary: string; original: string };
+type Proposal = { channel: string; ts: string; owner: string; repo: string; kind: string; title: string; summary: string; original: string };
+
+// What recovery searches for to tell a landed proposal from a missing one. Built from Slack ids only.
+export const refFor = (channel: string, ts: string): string => `slack-ref:${channel}:${ts}`;
 
 // Original first and fenced, then the AI's words clearly labelled as generated.
 export function proposalText(p: Proposal): string {
@@ -29,5 +32,6 @@ export function proposalText(p: Proposal): string {
     `*AI summary* (generated, may be wrong): ${escapeSlack(oneLine(p.summary))}`,
     `*Proposed issue* in \`${p.owner}/${p.repo}\` (${escapeSlack(p.kind)}): ${escapeSlack(oneLine(p.title))}`,
     "Approvers: react with :white_check_mark: to file this issue.",
+    `Ref: \`${refFor(p.channel, p.ts)}\``,
   ].join("\n");
 }

@@ -1,20 +1,29 @@
 import type { CreateOutcome, FindOutcome } from "../../src/github/index.js";
 import type { SlackApi } from "../../src/slack/api.js";
 
-export function fakeSlack(opts: { failOn?: (text: string) => boolean } = {}) {
+export function fakeSlack(opts: { failOn?: (text: string) => boolean; failReactions?: boolean; failError?: Error } = {}) {
   const posts: { channel: string; thread_ts: string; text: string; ts: string }[] = [];
+  const reactions = new Map<string, { name: string; users: string[] }[]>(); // key: channel|ts
+  const channelHistory: { channel: string; ts: string; user?: string; text?: string; thread_ts?: string; subtype?: string; bot_id?: string }[] = [];
   const api: SlackApi = {
+    async reactionsOn({ channel, ts }) {
+      if (opts.failReactions) throw new Error("slack down");
+      return reactions.get(`${channel}|${ts}`) ?? [];
+    },
+    async history({ channel, oldest, max }) {
+      return channelHistory.filter((m) => m.channel === channel && Number(m.ts) > Number(oldest)).sort((a, b) => Number(a.ts) - Number(b.ts)).slice(0, max);
+    },
     async threadMessages({ channel, thread_ts }) {
       return posts.filter((p) => p.channel === channel && p.thread_ts === thread_ts).map((p) => ({ ts: p.ts, user: BOT, text: p.text }));
     },
     async postMessage(a) {
-      if (opts.failOn?.(a.text)) throw new Error("slack down");
+      if (opts.failOn?.(a.text)) throw opts.failError ?? new Error("slack down");
       const ts = `1800000000.${String(posts.length + 1).padStart(6, "0")}`;
       posts.push({ ...a, ts });
       return { ts };
     },
   };
-  return Object.assign(api, { posts });
+  return Object.assign(api, { posts, reactions, channelHistory });
 }
 
 export type CreateArgs = { owner: string; repo: string; title: string; body: string; labels?: string[]; assignee?: string };

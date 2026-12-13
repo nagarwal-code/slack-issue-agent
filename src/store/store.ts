@@ -31,6 +31,7 @@ export type Item = {
   creator_login: string | null;
   first_create_at: number | null;
   target_repo: string | null;
+  outages: number;
   created_at: number;
   updated_at: number;
 };
@@ -50,7 +51,7 @@ export type IngestResult =
 const PATCHABLE = [
   "triage_json", "project", "kind", "issue_title", "issue_body", "proposal_ts", "approved_by", "creating_started_at",
   "issue_number", "issue_url", "reply_ts", "attempts", "last_error", "next_attempt_at", "lease_until",
-  "create_attempts", "reconcile_clean", "last_reconcile_at", "creator_login", "first_create_at", "target_repo",
+  "create_attempts", "reconcile_clean", "last_reconcile_at", "creator_login", "first_create_at", "target_repo", "outages",
 ] as const;
 // Extra conditions a CAS can carry: the counters its caller decided on. A caller working from a stale read loses.
 export type Expect = Partial<Pick<Item, "create_attempts" | "reconcile_clean">>;
@@ -148,6 +149,22 @@ export function openStore(path: string, { now = Date.now }: { now?: () => number
       for (const c of cols) params[c] = a.patch[c] as string | number | null;
       return tx(() => Number(prepared(sql).run(params).changes) === 1);
     },
+
+    // Lease (plan section 3): a CAS on lease_until, so a sweeper never works on an item another worker holds.
+    claim(a: { id: number; state: State; now: number; until: number }): boolean {
+      const res = prepared("UPDATE items SET lease_until = :until WHERE id = :id AND state = :state AND (lease_until IS NULL OR lease_until < :now)").run(a);
+      return Number(res.changes) === 1;
+    },
+    release: (id: number) => void prepared("UPDATE items SET lease_until = NULL WHERE id = :id").run({ id }),
+    releaseAllLeases: () => void db.exec("UPDATE items SET lease_until = NULL"),
+    // Items a sweeper may look at: live states, due, and not leased.
+    listSweepable: (now: number) =>
+      prepared(
+        `SELECT * FROM items WHERE state IN ('received','classified','proposal_posting','proposed','approved','issue_creating','issue_created')
+         AND (lease_until IS NULL OR lease_until < :now) AND (next_attempt_at IS NULL OR next_attempt_at <= :now) ORDER BY id`,
+      ).all({ now }) as Item[],
+    maxMessageTs: (channelId: string) =>
+      ((prepared("SELECT MAX(message_ts) AS ts FROM items WHERE channel_id = :channelId").get({ channelId }) as { ts: string | null }).ts) ?? undefined,
 
     getItem,
     getByMessage,

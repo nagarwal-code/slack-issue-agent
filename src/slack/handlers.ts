@@ -1,13 +1,14 @@
 import { z } from "zod";
 import { buildIssueBody, type createGitHub } from "../github/index.js";
 import type { Registry } from "../registry.js";
+import type { State } from "../store/states.js";
 import type { Store, Item } from "../store/store.js";
 import { TriageFailed } from "../triage/triage.js";
 import type { Triager } from "../triage/types.js";
 import { validateTriage } from "../triage/validate.js";
 import type { SlackApi } from "./api.js";
 import type { Settings } from "./settings.js";
-import { proposalText } from "./text.js";
+import { proposalText, refFor } from "./text.js";
 
 type Log = { info(o: Record<string, unknown>, m?: string): void; warn(o: Record<string, unknown>, m?: string): void; error(o: Record<string, unknown>, m?: string): void };
 
@@ -99,12 +100,23 @@ function persistReaction(d: Deps, meta: { eventId: string; teamId: string; type:
 
 const threadOf = (i: Item) => i.thread_ts ?? i.message_ts;
 
-async function note(d: Deps, item: Item, text: string): Promise<void> {
+export async function note(d: Deps, item: Item, text: string): Promise<void> {
   try {
     await d.slack.postMessage({ channel: item.channel_id, thread_ts: threadOf(item), text });
   } catch (e) {
     d.log.error({ reason: "slack_post_failed", itemId: item.id, err: String(e) });
   }
+}
+
+// Failure bookkeeping for the sweeper (plan section 9). `outage:` failures (Slack or Groq down, rate limited) do not count
+// against the item; `error:` failures (the item or our config is at fault) do. Nothing here changes the state.
+const PERMANENT_SLACK = new Set(["channel_not_found", "not_in_channel", "is_archived", "msg_too_long", "invalid_auth", "account_inactive", "missing_scope", "no_permission"]);
+export function failureKind(e: unknown): "outage" | "error" {
+  const slackError = (e as { data?: { error?: unknown } } | null)?.data?.error;
+  return typeof slackError === "string" && PERMANENT_SLACK.has(slackError) ? "error" : "outage";
+}
+function markFailure(d: Deps, id: number, state: State, kind: "outage" | "error", why: string): void {
+  d.store.update({ id, state, patch: { last_error: `${kind}:${why}` } });
 }
 
 // Post-ack: triage a received item, then propose, ignore or park it. Every step is a CAS, so a duplicate run is harmless.
@@ -117,8 +129,10 @@ export async function processItem(d: Deps, id: number): Promise<void> {
     raw = await d.triage({ text: item.text });
   } catch (e) {
     if (e instanceof TriageFailed && !e.transient && e.reason !== "api_error") return failTriage(d, item, e.reason);
-    // Transient, or a config fault: the item stays `received` for the sweeper (step 7) or an operator.
-    return void d.log.error({ reason: "triage_unavailable", itemId: id, why: e instanceof TriageFailed ? e.reason : "unexpected" });
+    // Transient, or a config fault: the item stays `received` and the sweeper retries it with backoff.
+    const why = e instanceof TriageFailed ? e.reason : "unexpected";
+    markFailure(d, id, "received", e instanceof TriageFailed && e.transient ? "outage" : "error", `triage_${why}`);
+    return void d.log.error({ reason: "triage_unavailable", itemId: id, why });
   }
 
   const v = validateTriage(raw, Object.keys(d.registry));
@@ -132,22 +146,84 @@ export async function processItem(d: Deps, id: number): Promise<void> {
     return;
   }
 
-  const project = d.registry[o.project!]!;
-  const issue_body = buildIssueBody({ channel: item.channel_id, ts: item.message_ts, original: item.text, summary: o.summary });
-  const patch = { triage_json, project: o.project!, kind: o.kind!, issue_title: o.title, issue_body };
+  const patch = {
+    triage_json, project: o.project!, kind: o.kind!, issue_title: o.title,
+    issue_body: buildIssueBody({ channel: item.channel_id, ts: item.message_ts, original: item.text, summary: o.summary }),
+  };
   if (d.store.transition({ id, from: "received", to: "classified", patch }) !== "applied") return;
-  if (d.store.transition({ id, from: "classified", to: "proposal_posting" }) !== "applied") return;
-  try {
-    const { ts } = await d.slack.postMessage({
-      channel: item.channel_id,
-      thread_ts: threadOf(item),
-      text: proposalText({ owner: project.owner, repo: project.repo, kind: o.kind!, title: o.title, summary: o.summary, original: item.text }),
-    });
-    d.store.transition({ id, from: "proposal_posting", to: "proposed", patch: { proposal_ts: ts } });
-  } catch (e) {
-    // Left in proposal_posting: the proposal may or may not exist in Slack, so step 7's recovery decides.
-    d.log.error({ reason: "proposal_post_failed", itemId: id, err: String(e) });
+  await proposeItem(d, id);
+}
+
+// A `classified` item has its triage stored, so a crash after classification resumes here without calling the model again.
+export async function proposeItem(d: Deps, id: number): Promise<void> {
+  const item = d.store.getItem(id);
+  if (!item || item.state !== "classified") return;
+  const out = validateTriage(safeParse(item.triage_json), Object.keys(d.registry));
+  if (!out.ok || out.output.decision !== "actionable") {
+    // The stored triage can't be trusted any more (for example the registry changed). A human decides.
+    d.store.transition({ id, from: "classified", to: "needs_human", patch: { last_error: "stored_triage_invalid" } });
+    return note(d, item, "I couldn't resume this item because its stored triage is no longer valid, so a human needs to look.");
   }
+  if (d.store.transition({ id, from: "classified", to: "proposal_posting" }) !== "applied") return;
+  await postProposal(d, id);
+}
+
+const safeParse = (s: string | null): unknown => {
+  try {
+    return s === null ? null : JSON.parse(s);
+  } catch {
+    return null;
+  }
+};
+
+// Posts the proposal for an item in proposal_posting, then moves it to proposed. If our own post with this item's ref is
+// already in the thread (the process died after posting), that post is adopted instead of posting twice.
+export async function postProposal(d: Deps, id: number): Promise<void> {
+  const item = d.store.getItem(id);
+  if (!item || item.state !== "proposal_posting" || !item.project || !item.kind || !item.issue_title) return;
+  const project = Object.hasOwn(d.registry, item.project) ? d.registry[item.project] : undefined;
+  const triage = validateTriage(safeParse(item.triage_json), Object.keys(d.registry));
+  if (!project || !triage.ok) {
+    d.store.transition({ id, from: "proposal_posting", to: "needs_human", patch: { last_error: "stored_triage_invalid" } });
+    return note(d, item, "I couldn't resume this item because its stored triage is no longer valid, so a human needs to look.");
+  }
+  const thread_ts = threadOf(item);
+  try {
+    const ref = refFor(item.channel_id, item.message_ts);
+    const landed = (await d.slack.threadMessages({ channel: item.channel_id, thread_ts })).find((m) => m.user === d.botUserId && m.text?.includes(ref));
+    const ts = landed
+      ? landed.ts
+      : (await d.slack.postMessage({
+          channel: item.channel_id, thread_ts,
+          text: proposalText({ channel: item.channel_id, ts: item.message_ts, owner: project.owner, repo: project.repo, kind: item.kind, title: item.issue_title, summary: triage.output.summary, original: item.text }),
+        })).ts;
+    if (d.store.transition({ id, from: "proposal_posting", to: "proposed", patch: { proposal_ts: ts } }) !== "applied") return;
+  } catch (e) {
+    // The post may or may not exist in Slack: the next attempt looks for our ref before posting again.
+    markFailure(d, id, "proposal_posting", failureKind(e), "proposal_post");
+    return void d.log.error({ reason: "proposal_post_failed", itemId: id, err: String(e) });
+  }
+  await applyExistingApproval(d, id);
+}
+
+// An approver may react after the proposal is posted but before its ts is stored; that reaction found no proposal and was
+// dropped. Slack still has it, so look once (a failed read is logged; the sweeper does not re-read) and apply an approver's ✅ through the same CAS as a live reaction.
+async function applyExistingApproval(d: Deps, id: number): Promise<void> {
+  const item = d.store.getItem(id);
+  if (!item || item.state !== "proposed" || !item.proposal_ts) return;
+  let reactions;
+  try {
+    reactions = await d.slack.reactionsOn({ channel: item.channel_id, ts: item.proposal_ts });
+  } catch (e) {
+    return void d.log.error({ reason: "reactions_read_failed", itemId: id, err: String(e) }); // known limit: an approval in this window is then only picked up by a human re-reacting
+  }
+  const approver = reactions.find((r) => r.name === "white_check_mark")?.users.find((u) => d.settings.approvers.includes(u));
+  if (!approver) return;
+  const res = d.store.transition({
+    id, from: "proposed", to: "approved", patch: { approved_by: approver },
+    event: { eventId: `recovered-approval:${id}:${approver}`, teamId: "recovered", type: "reaction_added" },
+  });
+  if (res === "applied") await fileIssue(d, id);
 }
 
 async function failTriage(d: Deps, item: Item, reason: string): Promise<void> {
@@ -166,6 +242,7 @@ export async function fileIssue(d: Deps, id: number): Promise<void> {
   try {
     creator = await d.github.login();
   } catch (e) {
+    markFailure(d, id, "approved", "outage", "login_lookup");
     return void d.log.error({ reason: "login_lookup_failed", itemId: id, err: String(e) });
   }
   const at = (d.now ?? Date.now)();
@@ -220,6 +297,7 @@ export async function replyIssue(d: Deps, id: number): Promise<void> {
     const ts = existing ? existing.ts : (await d.slack.postMessage({ channel: item.channel_id, thread_ts, text: `Filed: ${item.issue_url}` })).ts;
     d.store.transition({ id, from: "issue_created", to: "replied", patch: { reply_ts: ts } });
   } catch (e) {
+    markFailure(d, id, "issue_created", failureKind(e), "reply");
     d.log.error({ reason: "reply_failed", itemId: id, err: String(e) }); // stays issue_created; the sweeper retries the reply only
   }
 }
