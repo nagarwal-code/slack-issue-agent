@@ -19,3 +19,6 @@
 - **Resolve action**: the only exit from `needs_human`, via `npm run items -- resolve <item>`: `--adopt <n>`, `--confirm-absent` (once per item) or `--drop`. Runs in a CAS with an audit row.
 - **Registry**: `registry.json`, project key to `{owner, repo, assignee, description}`. The only source of repo, owner and assignee; the model sees keys and descriptions only.
 - **Slack-ref marker**: `<!-- slack-ref:{channel_id}:{message_ts} -->`, the last line of every issue body. Reconciliation reads it from the last line only, so a marker typed into a Slack message cannot be mistaken for ours.
+- **CAS (compare-and-swap)**: `UPDATE items SET state=:to WHERE id=:id AND state=:from`. The only way an item changes state (`store.transition`); it returns true only for the one caller whose update changed the row.
+- **Approver**: a Slack user id listed in `config.json` `approvers`. Only their ✅ on a proposal can start filing an issue.
+- **Post-ack job**: the work that runs after an event is persisted and acked (triage, posting, filing). Safe to run twice, because every step is a CAS.

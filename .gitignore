@@ -4,3 +4,6 @@ node_modules/
 *.db-*
 dist/
 evals/reports/
+config.json
+.env.*
+!.env.example

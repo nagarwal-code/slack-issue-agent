@@ -180,7 +180,7 @@ A dropped reply increments a `reply_in_known_thread` counter, including replies 
 3. Triage module (one LLM call), tuned against the evals. Try a smaller pre-filter model only if the evals show a recall match and a real cost or latency win.
 4. Registry plus the Octokit client against the throwaway repos. Uses `@octokit/rest` (no retry plugin), because the `octokit` meta package bundles auto-retry that would re-POST a create on a 5xx. Live check via `npm run github:smoke`, run by hand only.
 5. SQLite schema, the state machine, idempotency (section 2) and exact duplicates.
-6. Bolt wiring, the dry-run proposal, the allowlisted ✅ and the concurrent-approval CAS. Verify Bolt's ack behaviour here.
+6. Bolt wiring, the dry-run proposal, the allowlisted ✅ and the concurrent-approval CAS. Verify Bolt's ack behaviour here. **Verified (Bolt 5.2.0):** `App.processEvent` acks every Events API envelope before any listener or middleware runs, so persist-before-ack cannot be done in a Bolt listener. `src/slack/receiver.ts` wraps `SocketModeClient`: persist, then ack, then the job. Bolt's `App` is used only for its Web API client and lifecycle.
 7. Failure handling: crash recovery, reconciliation, `needs_human` with the operator command, and the startup catch-up.
 8. Observability: a per-message trace ID, and token and cost logging.
 9. Later: fuzzy duplicates, hooks, a registry MCP server and plugin, and permission-mode experiments.

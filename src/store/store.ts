@@ -1,0 +1,134 @@
+import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { SCHEMA } from "./schema.js";
+import { canTransition, type State } from "./states.js";
+
+export type Item = {
+  id: number;
+  channel_id: string;
+  message_ts: string;
+  thread_ts: string | null;
+  author: string;
+  text: string;
+  state: State;
+  triage_json: string | null;
+  project: string | null;
+  kind: string | null;
+  issue_title: string | null;
+  issue_body: string | null;
+  proposal_ts: string | null;
+  approved_by: string | null;
+  creating_started_at: number | null;
+  issue_number: number | null;
+  issue_url: string | null;
+  reply_ts: string | null;
+  attempts: number;
+  last_error: string | null;
+  next_attempt_at: number | null;
+  lease_until: number | null;
+  created_at: number;
+  updated_at: number;
+};
+
+export type EventMeta = { eventId: string; teamId: string; type: string };
+export type MessageEvent = EventMeta & { channelId: string; messageTs: string; threadTs?: string; author: string; text: string };
+
+export type TransitionResult = "applied" | "event_seen" | "cas_lost";
+
+export type IngestResult =
+  | { kind: "new"; item: Item }
+  | { kind: "duplicate_event" }
+  | { kind: "duplicate_message" }
+  | { kind: "thread_reply"; root: Item };
+
+// The only columns a transition may write besides `state`. Fixed here, so a column name never comes from a caller's data.
+const PATCHABLE = [
+  "triage_json", "project", "kind", "issue_title", "issue_body", "proposal_ts", "approved_by", "creating_started_at",
+  "issue_number", "issue_url", "reply_ts", "attempts", "last_error", "next_attempt_at", "lease_until",
+] as const;
+export type Patch = Partial<Pick<Item, (typeof PATCHABLE)[number]>>;
+
+export function openStore(path: string, { now = Date.now }: { now?: () => number } = {}) {
+  const db = new DatabaseSync(path);
+  db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;"); // timeout first: switching to WAL takes a lock
+  db.exec(SCHEMA);
+
+  // BEGIN IMMEDIATE takes the write lock up front, so two connections (or processes) serialise here.
+  function tx<T>(fn: () => T): T {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const out = fn();
+      db.exec("COMMIT");
+      return out;
+    } catch (e) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // A failed COMMIT can already have ended the transaction. The original error is the one worth reporting.
+      }
+      throw e;
+    }
+  }
+
+  const cache = new Map<string, StatementSync>();
+  const prepared = (sql: string) => cache.get(sql) ?? (cache.set(sql, db.prepare(sql)), cache.get(sql)!);
+
+  const insertEvent = db.prepare("INSERT INTO events (event_id, team_id, type, received_at) VALUES (:eventId, :teamId, :type, :at) ON CONFLICT DO NOTHING");
+  const recordInTx = (e: EventMeta) => Number(insertEvent.run({ eventId: e.eventId, teamId: e.teamId, type: e.type, at: now() }).changes) === 1;
+
+  const selectById = db.prepare("SELECT * FROM items WHERE id = :id");
+  const selectByMessage = db.prepare("SELECT * FROM items WHERE channel_id = :channelId AND message_ts = :ts");
+  const selectByProposal = db.prepare("SELECT * FROM items WHERE channel_id = :channelId AND proposal_ts = :ts");
+  const insertItem = db.prepare(
+    `INSERT INTO items (channel_id, message_ts, thread_ts, author, text, state, created_at, updated_at)
+     VALUES (:channelId, :messageTs, :threadTs, :author, :text, 'received', :at, :at) ON CONFLICT DO NOTHING`,
+  );
+
+  const getItem = (id: number) => selectById.get({ id }) as Item | undefined;
+  const getByMessage = (channelId: string, ts: string) => selectByMessage.get({ channelId, ts }) as Item | undefined;
+
+  return {
+    // Section 2: persist the event and the item in one transaction, before anything is acked.
+    // A message with no author or text (a bot or file subtype) throws and stores nothing. The caller filters those
+    // out first; they must never be recorded as a "duplicate".
+    ingest(e: MessageEvent): IngestResult {
+      return tx(() => {
+        if (!recordInTx(e)) return { kind: "duplicate_event" };
+        const threadTs = e.threadTs || undefined; // Slack never sends "", but an empty string must not look like a thread
+        if (threadTs && threadTs !== e.messageTs) {
+          const root = getByMessage(e.channelId, threadTs);
+          if (root) return { kind: "thread_reply", root };
+        }
+        const res = insertItem.run({ channelId: e.channelId, messageTs: e.messageTs, threadTs: threadTs ?? null, author: e.author, text: e.text, at: now() });
+        if (Number(res.changes) === 0) return { kind: "duplicate_message" };
+        return { kind: "new", item: getItem(Number(res.lastInsertRowid))! };
+      });
+    },
+
+    // For events that are not messages (reactions): persisted too, so they are never lost or double-handled.
+    recordEvent: (e: EventMeta): boolean => tx(() => recordInTx(e)),
+
+    // Compare-and-swap (plan section 3). True only for the one caller whose UPDATE changed the row.
+    // With `event`, the event is stored in the same transaction, and an already-seen event changes nothing.
+    // A lost CAS still leaves the event recorded (it was received and handled, as "nothing to do"); only a new
+    // event can win, so a redelivery never applies twice. Callers check authorisation BEFORE passing an event.
+    // "applied" is the only result that licenses the caller's next step. A thrown error (SQLITE_BUSY) means not applied.
+    transition(a: { id: number; from: State; to: State; patch?: Patch; event?: EventMeta }): TransitionResult {
+      if (!canTransition(a.from, a.to)) throw new Error(`illegal transition ${a.from} -> ${a.to}`);
+      const cols = PATCHABLE.filter((c) => a.patch?.[c] !== undefined);
+      const sql = `UPDATE items SET state = :to, updated_at = :at${cols.map((c) => `, ${c} = :${c}`).join("")} WHERE id = :id AND state = :from`;
+      return tx(() => {
+        if (a.event && !recordInTx(a.event)) return "event_seen";
+        const params: Record<string, string | number | null> = { to: a.to, at: now(), id: a.id, from: a.from };
+        for (const c of cols) params[c] = a.patch![c] as string | number | null;
+        return Number(prepared(sql).run(params).changes) === 1 ? "applied" : "cas_lost";
+      });
+    },
+
+    getItem,
+    getByMessage,
+    getByProposal: (channelId: string, ts: string) => selectByProposal.get({ channelId, ts }) as Item | undefined,
+    countItems: () => Number((db.prepare("SELECT COUNT(*) AS n FROM items").get() as { n: number }).n),
+    close: () => db.close(),
+  };
+}
+export type Store = ReturnType<typeof openStore>;
