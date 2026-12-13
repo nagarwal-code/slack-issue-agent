@@ -7,9 +7,9 @@ export const states = [
 export type State = (typeof states)[number];
 
 const next: Record<State, readonly State[]> = {
-  received: ["classified", "triage_failed"],
+  received: ["classified", "triage_failed", "ignored"], // ignored: the source message was deleted
   classified: ["proposal_posting", "ignored", "needs_info"],
-  proposal_posting: ["proposed"],
+  proposal_posting: ["proposed", "ignored"],
   proposed: ["approved", "ignored", "expired"], // ignored: the source message was deleted
   approved: ["issue_creating", "ignored"],
   issue_creating: ["issue_created", "failed", "needs_human"],
