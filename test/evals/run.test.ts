@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { loadSplit } from "../../evals/load.js";
-import { runEval } from "../../evals/run.js";
+import { runEval, usageTotals } from "../../evals/run.js";
 import { naive, oracle } from "../../evals/triagers/fakes.js";
+import { TriageFailed } from "../../src/triage/triage.js";
+import type { Triager } from "../../src/triage/types.js";
 
 const dev = loadSplit("dev");
 
@@ -25,6 +27,73 @@ describe("runEval", () => {
     expect(seen).toEqual(["dev"]);
   });
 
+  describe("infrastructure failures", () => {
+    const failing = (reason: ConstructorParameters<typeof TriageFailed>[0], id: string): Triager => {
+      const ok = oracle(dev);
+      return async (input) => {
+        if (dev.find((c) => c.id === id)!.input.text === input.text) throw new TriageFailed(reason);
+        return ok(input);
+      };
+    };
+
+    it("a transient failure is not scored: metrics stay model-only, and the run is flagged incomplete", async () => {
+      const r = await runEval({ split: "dev", triager: failing("rate_limited", "bug-01") });
+      expect(r.report.schemaValidity).toBe(1);
+      expect(r.report.binary.f1).toBe(1);
+      expect(r.infraFailureIds).toEqual(["bug-01"]);
+      expect(r.summary.infraFailures).toBe(1);
+      expect(r.gate.pass).toBe(false);
+      expect(r.gate.failures.join()).toMatch(/incomplete/);
+    });
+
+    it("a model-caused failure still counts against the model", async () => {
+      const r = await runEval({ split: "dev", triager: failing("bad_json", "bug-01") });
+      expect(r.report.schemaValidity).toBeLessThan(1);
+      expect(r.infraFailureIds).toEqual([]);
+    });
+
+    it.each([["api_error"], ["bad_request"]] as const)("%s: a config or request fault is surfaced, not silently scored", async (reason) => {
+      const run = runEval({ split: "dev", triager: failing(reason, "bug-01") });
+      if (reason === "api_error") await expect(run).rejects.toMatchObject({ reason });
+      else expect((await run).report.schemaValidity).toBeLessThan(1); // 400 json_validate_failed is a model failure
+    });
+
+    it("a non-TriageFailed error (a code bug) aborts the run instead of reading as model quality", async () => {
+      const t: Triager = async () => { throw new TypeError("boom"); };
+      await expect(runEval({ split: "dev", triager: t })).rejects.toThrow("boom");
+    });
+
+    it("a run where every case hit an infrastructure failure scores nothing and fails the gate", async () => {
+      const t: Triager = async () => { throw new TriageFailed("rate_limited"); };
+      const r = await runEval({ split: "dev", triager: t });
+      expect(r.infraFailureIds).toHaveLength(dev.length);
+      expect(r.gate.pass).toBe(false);
+    });
+
+    it("the holdout summary reports a count only, never case ids", async () => {
+      const hold = loadSplit("holdout");
+      const first = hold[0]!;
+      const r = await runEval({ split: "holdout", triager: async (i) => { if (i.text === first.input.text) throw new TriageFailed("timeout"); return oracle(hold)(i); } });
+      expect(r.summary.infraFailures).toBe(1);
+      expect(JSON.stringify(r.summary)).not.toContain(first.id);
+    });
+  });
+
+  describe("throttling", () => {
+    it("sleeps delayMs between calls, not before the first or after the last", async () => {
+      const waits: number[] = [];
+      await runEval({ split: "dev", triager: oracle(dev), delayMs: 250, sleep: async (ms) => void waits.push(ms) });
+      expect(waits).toHaveLength(dev.length - 1);
+      expect(new Set(waits)).toEqual(new Set([250]));
+    });
+
+    it("does not sleep by default", async () => {
+      const waits: number[] = [];
+      await runEval({ split: "dev", triager: oracle(dev), sleep: async (ms) => void waits.push(ms) });
+      expect(waits).toEqual([]);
+    });
+  });
+
   it("the holdout summary has aggregates only, no case ids or text", async () => {
     const hold = loadSplit("holdout");
     const r = await runEval({ split: "holdout", triager: naive });
@@ -34,5 +103,14 @@ describe("runEval", () => {
       expect(s).not.toContain(c.input.text);
     }
     expect(r.summary).toHaveProperty("binaryF1");
+  });
+});
+
+describe("usageTotals", () => {
+  it("sums tokens and prices them at gpt-oss-20b rates ($0.17 in / $0.36 out per M)", () => {
+    const u = { inputTokens: 1_000_000, outputTokens: 1_000_000, latencyMs: 100, truncated: false };
+    expect(usageTotals([u, { ...u, inputTokens: 0, outputTokens: 0, latencyMs: 300, truncated: true }])).toEqual({
+      calls: 2, inputTokens: 1_000_000, outputTokens: 1_000_000, truncated: 1, avgLatencyMs: 200, estCostUsd: 0.53,
+    });
   });
 });

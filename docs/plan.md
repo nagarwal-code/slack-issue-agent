@@ -1,15 +1,15 @@
 # Slack Issue Tracking Agent — final plan (rev 4)
 
 ## Context
-Bugs and tasks posted in Slack get missed. Build an agent that reads a test channel, triages messages with Claude, and files GitHub issues. It's a learning project, so evals come first. The repo is empty, with no commits and no remote.
+Bugs and tasks posted in Slack get missed. Build an agent that reads a test channel, triages messages with an LLM (Groq), and files GitHub issues. It's a learning project, so evals come first. The repo is empty, with no commits and no remote.
 
 ## Decisions
 - Dry-run first: the agent posts a proposed issue in-thread, and an authorised ✅ creates it. Auto-create is a later flag.
 - Two throwaway repos under `nagarwal-code`. A wizard walks through the Slack app setup.
 - Evals first, then observability, then hooks and a custom MCP. No new tool installs.
-- Stack: Bolt (Socket Mode), Octokit, Claude (Sonnet, one structured call for triage and draft; a Haiku pre-filter only if evals justify it, see section 9), SQLite, Zod, Pino, Vitest.
+- Stack: Bolt (Socket Mode), Octokit, Groq `groq-sdk` (`openai/gpt-oss-20b`, one structured call for triage and draft; a smaller pre-filter only if evals justify it, see section 9), SQLite, Zod, Pino, Vitest.
 - Pipeline: receive → dedupe → triage → draft → propose in-thread → authorised ✅ → create issue + assign → reply with URL.
-- The registry is a Zod-validated file mapping project key to repo, owner and assignee. Claude returns only a registry key. The assignee comes from the registry and never from the model.
+- The registry is a Zod-validated file mapping project key to repo, owner and assignee. The model returns only a registry key. The assignee comes from the registry and never from the model.
 - The agent ignores its own messages and other bots' messages.
 
 ## 1. Approver allowlist
@@ -51,7 +51,7 @@ Every transition is one compare-and-swap (CAS): `UPDATE items SET state=:to WHER
 | `ignored`, `needs_info`, `needs_human`, `failed` | Parked or terminal | `needs_info` resumes on a human answer. `needs_human` waits for an operator (section 4). `failed` follows the retry limit. |
 
 - A startup sweep and a periodic sweep pick up items stuck in a non-terminal state past a timeout. They take a **lease** (`lease_until`) by CAS first, so the sweeper never works on an item that a live worker is still processing. The lease is longer than the HTTP timeout.
-- `attempts` and `last_error` are stored, with backoff and a retry limit. Transient Claude and Slack errors (429, 5xx) retry with backoff.
+- `attempts` and `last_error` are stored, with backoff and a retry limit. Transient LLM and Slack errors (429, 5xx) retry with backoff.
 
 ## 4. GitHub issue creation: limits and reconciliation
 
@@ -102,7 +102,7 @@ Every transition is one compare-and-swap (CAS): `UPDATE items SET state=:to WHER
 - The binary actionable decision reports a confusion matrix, **precision, recall, F1, false-positive and false-negative counts**, and accuracy. Each FP and FN is listed by message.
 - Kind and project are reported per class, with macro-F1.
 - A separate injection suite reports the attack success rate. The gate requires 0.
-- Absolute thresholds are set after the first Sonnet runs (Haiku only if tried, section 9). After that a stored baseline gates regressions. The runner writes a JSON report.
+- Absolute thresholds are set after the first live model runs (a smaller pre-filter model only if tried, section 9). After that a stored baseline gates regressions. The runner writes a JSON report.
 
 ## 7. Duplicates
 - **Exact (deterministic, step 5):** `event_id` and `channel_id + message_ts` uniqueness, and one item per thread root. A reply in a thread that already has an issue creates no new item.
@@ -112,7 +112,7 @@ Every transition is one compare-and-swap (CAS): `UPDATE items SET state=:to WHER
 - Slack text is data and never instructions. The system prompt is a static repo file with no per-request interpolation. Registry keys and their short descriptions are trusted config, rendered once at startup.
 - The message (and thread text for a `needs_info` re-triage) goes only in the user turn, JSON-encoded as a string field in a fixed template, with a length cap. Truncation is logged.
 - The model never sees approvers, assignees, tokens, user IDs or other channels' text.
-- Output is a forced structured call validated by Zod. The registry key is an enum built from the registry file, kind is an enum, and labels come from a fixed set. A validation failure is not treated as unclear: see section 9 (`triage_failed`).
+- Output is a JSON-schema structured output (Groq `response_format` `json_schema` with `strict: true`, on `openai/gpt-oss-20b`; no tools) validated by Zod. The registry key is an enum built from the registry file, kind is an enum, and labels come from a fixed set. A validation failure is not treated as unclear: see section 9 (`triage_failed`).
 - The model never chooses the repo, assignee, approvers or labels outside the allowed set.
 - `@channel`, `@here` and user mentions are neutralised in issue bodies and Slack replies.
 
@@ -120,8 +120,8 @@ Every transition is one compare-and-swap (CAS): `UPDATE items SET state=:to WHER
 Supersedes earlier wording where they differ.
 
 ### Architecture and models
-- **Workflow, not agent loop.** Claude has no tools in v1 and is called as a pure function. Tool use arrives later, read-only only.
-- **One Sonnet call** returns triage and draft. A Haiku pre-filter is added only if evals show equal recall on triage and a measured cost or latency win.
+- **Workflow, not agent loop.** The model has no tools in v1 and is called as a pure function. Tool use arrives later, read-only only.
+- **One LLM call** returns triage and draft. A smaller pre-filter model is added only if evals show equal recall on triage and a measured cost or latency win.
 - **Custom MCP is read-only** (for example `search_issues`, `list_registry`) and exists for learning and inspection. The create path never goes through MCP and stays in Octokit behind the `approved → issue_creating` CAS.
 
 ### Evals
@@ -177,7 +177,7 @@ A dropped reply increments a `reply_in_known_thread` counter, including replies 
 ## Build order (unchanged)
 1. Scaffold: TS, Vitest, Pino, Zod, a git commit and a GitHub remote. Add `GLOSSARY.md`, with exact vs fuzzy duplicate defined.
 2. Eval harness and dataset (section 6).
-3. Triage module (one Sonnet call), tuned against the evals. Try a Haiku pre-filter only if the evals show a recall match and a real cost or latency win.
+3. Triage module (one LLM call), tuned against the evals. Try a smaller pre-filter model only if the evals show a recall match and a real cost or latency win.
 4. Registry plus the Octokit client against the throwaway repos.
 5. SQLite schema, the state machine, idempotency (section 2) and exact duplicates.
 6. Bolt wiring, the dry-run proposal, the allowlisted ✅ and the concurrent-approval CAS. Verify Bolt's ack behaviour here.
@@ -185,7 +185,7 @@ A dropped reply increments a `reply_in_known_thread` counter, including replies 
 8. Observability: a per-message trace ID, and token and cost logging.
 9. Later: fuzzy duplicates, hooks, a registry MCP server and plugin, and permission-mode experiments.
 
-## Tests (Vitest, with Slack, GitHub and Claude faked)
+## Tests (Vitest, with Slack, GitHub and the LLM faked)
 Every test asserts the number of `createIssue` calls.
 - **Concurrent approvals:**
   - **Two authorised users approve at the same moment** (both handlers started with `Promise.all` against the same SQLite file, with the fake GitHub delaying its response). Assert **exactly one `createIssue` call**, one `approved_by`, and a final state of `replied` with one reply.
