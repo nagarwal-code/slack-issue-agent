@@ -15,7 +15,7 @@ export type Deps = {
   store: Store;
   slack: SlackApi;
   triage: Triager;
-  github: Pick<ReturnType<typeof createGitHub>, "createIssue">;
+  github: Pick<ReturnType<typeof createGitHub>, "createIssue" | "findByMarker" | "login">;
   registry: Registry;
   settings: Settings;
   botUserId: string;
@@ -159,11 +159,28 @@ async function failTriage(d: Deps, item: Item, reason: string): Promise<void> {
 export async function fileIssue(d: Deps, id: number): Promise<void> {
   const item = d.store.getItem(id);
   if (!item || item.state !== "approved") return;
-  if (d.store.transition({ id, from: "approved", to: "issue_creating", patch: { creating_started_at: (d.now ?? Date.now)() } }) !== "applied") return;
-
   const project = item.project && Object.hasOwn(d.registry, item.project) ? d.registry[item.project] : undefined;
+  // The listing must filter by the account that creates the issue, and that is recorded BEFORE the call so a rotated
+  // token cannot change it. If the lookup fails nothing was started: the item stays approved for the sweeper.
+  let creator: string;
+  try {
+    creator = await d.github.login();
+  } catch (e) {
+    return void d.log.error({ reason: "login_lookup_failed", itemId: id, err: String(e) });
+  }
+  const at = (d.now ?? Date.now)();
+  // first_create_at is set once: reconciliation lists from the FIRST attempt, so a late first issue is never missed.
+  // Creator, repo and listing start are fixed at the FIRST attempt: a rotated token or an edited registry must not
+  // change where reconciliation looks for an earlier, ambiguous attempt.
+  const target = item.target_repo ?? (project ? `${project.owner}/${project.repo}` : null);
+  const patch = {
+    creating_started_at: at, create_attempts: item.create_attempts + 1, first_create_at: item.first_create_at ?? at,
+    creator_login: item.creator_login ?? creator, ...(target ? { target_repo: target } : {}),
+  };
+  if (d.store.transition({ id, from: "approved", to: "issue_creating", patch }) !== "applied") return;
+
   const label = item.kind && Object.hasOwn(LABEL, item.kind) ? LABEL[item.kind as keyof typeof LABEL] : undefined;
-  if (!project || !label || !item.issue_title || !item.issue_body) {
+  if (!project || !target || !label || !item.issue_title || !item.issue_body) {
     // Cannot happen for an item we proposed. Never guess a repo.
     d.store.transition({ id, from: "issue_creating", to: "needs_human", patch: { last_error: "incomplete_item" } });
     return note(d, item, "I couldn't file this issue because its stored details were incomplete. A human needs to look.");
@@ -171,27 +188,38 @@ export async function fileIssue(d: Deps, id: number): Promise<void> {
 
   let outcome;
   try {
-    outcome = await d.github.createIssue({ owner: project.owner, repo: project.repo, title: item.issue_title, body: item.issue_body, labels: [label], assignee: project.assignee });
+    outcome = await d.github.createIssue({ owner: target.split("/")[0]!, repo: target.split("/")[1]!, title: item.issue_title, body: item.issue_body, labels: [label], assignee: project.assignee });
   } catch (e) {
     d.log.error({ reason: "create_threw", itemId: id, err: String(e) });
     outcome = { kind: "ambiguous" as const }; // the POST may have gone out; never retried blindly
   }
 
   if (outcome.kind === "created") {
-    d.store.transition({ id, from: "issue_creating", to: "issue_created", patch: { issue_number: outcome.number, issue_url: outcome.url } });
-    try {
-      const { ts } = await d.slack.postMessage({ channel: item.channel_id, thread_ts: threadOf(item), text: `Filed: ${outcome.url}` });
-      d.store.transition({ id, from: "issue_created", to: "replied", patch: { reply_ts: ts } });
-    } catch (e) {
-      d.log.error({ reason: "reply_failed", itemId: id, err: String(e) }); // stays issue_created; a reply-only retry is step 7
-    }
+    if (d.store.transition({ id, from: "issue_creating", to: "issue_created", patch: { issue_number: outcome.number, issue_url: outcome.url } }) === "applied") await replyIssue(d, id);
   } else if (outcome.kind === "failed") {
     d.store.transition({ id, from: "issue_creating", to: "failed", patch: { last_error: `github_${outcome.status}` } });
     await note(d, item, `GitHub refused to create the issue (HTTP ${outcome.status}). Nothing was created, and I won't retry.`);
+  } else if (outcome.kind === "rate_limited") {
+    d.store.transition({ id, from: "issue_creating", to: "needs_human", patch: { last_error: "rate_limited" } });
+    await note(d, item, "GitHub rate limit hit, so the issue was not created. I won't retry automatically: a human should check and re-file.");
   } else {
-    d.store.transition({ id, from: "issue_creating", to: "needs_human", patch: { last_error: outcome.kind } });
-    await note(d, item, outcome.kind === "rate_limited"
-      ? "GitHub rate limit hit, so the issue was not created. I won't retry automatically: a human should check and re-file."
-      : "I couldn't confirm whether GitHub created the issue. I won't retry automatically: a human should check the repo first.");
+    // Ambiguous: the issue may exist. Never retried here; the sweeper reconciles through the marker (src/recovery/reconcile.ts).
+    d.store.update({ id, state: "issue_creating", patch: { last_error: "ambiguous" } });
+  }
+}
+
+// The reply step for an `issue_created` item. It never creates anything. It first looks for our own post with the
+// issue URL in the thread (a reply that landed before a crash), so a retry cannot post twice (plan section 4).
+export async function replyIssue(d: Deps, id: number): Promise<void> {
+  const item = d.store.getItem(id);
+  if (!item || item.state !== "issue_created" || !item.issue_url) return;
+  const thread_ts = threadOf(item);
+  try {
+    // Slack may return the URL wrapped in <>, so those are stripped before the exact comparison.
+    const existing = (await d.slack.threadMessages({ channel: item.channel_id, thread_ts })).find((m) => m.user === d.botUserId && m.text?.replace(/[<>]/g, "") === `Filed: ${item.issue_url}`);
+    const ts = existing ? existing.ts : (await d.slack.postMessage({ channel: item.channel_id, thread_ts, text: `Filed: ${item.issue_url}` })).ts;
+    d.store.transition({ id, from: "issue_created", to: "replied", patch: { reply_ts: ts } });
+  } catch (e) {
+    d.log.error({ reason: "reply_failed", itemId: id, err: String(e) }); // stays issue_created; the sweeper retries the reply only
   }
 }

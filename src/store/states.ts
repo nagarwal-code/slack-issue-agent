@@ -7,16 +7,16 @@ export const states = [
 export type State = (typeof states)[number];
 
 const next: Record<State, readonly State[]> = {
-  received: ["classified", "triage_failed", "ignored"], // ignored: the source message was deleted
-  classified: ["proposal_posting", "ignored", "needs_info"],
-  proposal_posting: ["proposed", "ignored"],
+  received: ["classified", "triage_failed", "ignored", "needs_human"], // ignored: the source message was deleted
+  classified: ["proposal_posting", "ignored", "needs_info", "needs_human"],
+  proposal_posting: ["proposed", "ignored", "needs_human"],
   proposed: ["approved", "ignored", "expired"], // ignored: the source message was deleted
-  approved: ["issue_creating", "ignored"],
-  issue_creating: ["issue_created", "failed", "needs_human"],
+  approved: ["issue_creating", "ignored", "needs_human"],
+  issue_creating: ["issue_created", "failed", "needs_human", "approved"], // approved: the one more attempt after clean reconciliation
   issue_created: ["replied"],
   needs_info: ["classified"],
-  // Terminal. needs_human exits only through the operator command (step 7), which extends this table.
-  replied: [], triage_failed: [], expired: [], ignored: [], needs_human: [], failed: [],
+  // needs_human has no exits yet: the operator command (a later change) adds them with its own authorisation.
+  replied: [], triage_failed: [], expired: [], ignored: [], failed: [], needs_human: [],
 };
 
 export const canTransition = (from: State, to: State): boolean => next[from].includes(to);

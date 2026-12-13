@@ -235,6 +235,22 @@ describe("approval", () => {
     expect(github.calls).toHaveLength(1);
   });
 
+  it("records the token's login and the attempt count before it calls GitHub", async () => {
+    const s = setup();
+    const { id, proposalTs } = await proposed(s);
+    await s.run(reactionBody({ ts: proposalTs }));
+    expect(s.store.getItem(id)).toMatchObject({ creator_login: "bot-login", create_attempts: 1 });
+  });
+
+  it("if the login lookup fails, nothing is created and the item stays approved", async () => {
+    const s = setup();
+    s.github.login = async () => { throw new Error("github down"); };
+    const { id, proposalTs } = await proposed(s);
+    await s.run(reactionBody({ ts: proposalTs }));
+    expect(s.store.getItem(id)?.state).toBe("approved");
+    expect(s.github.calls).toHaveLength(0);
+  });
+
   it("created but the reply fails: the item stays issue_created, with one call", async () => {
     const slack = fakeSlack({ failOn: (t) => t.includes("issues/7") });
     const s = setup({ slack });
@@ -247,8 +263,8 @@ describe("approval", () => {
   it.each([
     ["failed", { kind: "failed", status: 422 }, "failed"],
     ["rate_limited", { kind: "rate_limited", retryAfterSec: 30 }, "needs_human"],
-    ["ambiguous", { kind: "ambiguous" }, "needs_human"],
-  ] as const)("a %s outcome parks the item as %s after exactly one call and is never retried", async (_n, outcome, state) => {
+    ["ambiguous", { kind: "ambiguous" }, "issue_creating"], // stays put: only reconciliation may decide (test/recovery)
+  ] as const)("a %s outcome leaves the item as %s after exactly one call and is never retried", async (_n, outcome, state) => {
     const s = setup({ github: fakeGitHub(outcome) });
     const { id, proposalTs } = await proposed(s);
     const job = persist(s.deps, reactionBody({ ts: proposalTs }))!;
@@ -256,7 +272,7 @@ describe("approval", () => {
     await job(); // running the job again must not create a second time
     expect(s.store.getItem(id)?.state).toBe(state);
     expect(s.github.calls).toHaveLength(1);
-    expect(s.slack.posts.at(-1)!.text).not.toContain("issues/");
+    expect(s.slack.posts.every((p) => !p.text.includes("issues/"))).toBe(true);
     if (outcome.kind === "rate_limited") expect(s.slack.posts.at(-1)!.text).toMatch(/rate limit/i); // definite not-created, worded as such
   });
 });

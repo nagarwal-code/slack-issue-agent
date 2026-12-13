@@ -1,5 +1,5 @@
 import { DatabaseSync, type StatementSync } from "node:sqlite";
-import { SCHEMA } from "./schema.js";
+import { LATER_COLUMNS, SCHEMA } from "./schema.js";
 import { canTransition, type State } from "./states.js";
 
 export type Item = {
@@ -25,6 +25,12 @@ export type Item = {
   last_error: string | null;
   next_attempt_at: number | null;
   lease_until: number | null;
+  create_attempts: number;
+  reconcile_clean: number;
+  last_reconcile_at: number | null;
+  creator_login: string | null;
+  first_create_at: number | null;
+  target_repo: string | null;
   created_at: number;
   updated_at: number;
 };
@@ -44,13 +50,19 @@ export type IngestResult =
 const PATCHABLE = [
   "triage_json", "project", "kind", "issue_title", "issue_body", "proposal_ts", "approved_by", "creating_started_at",
   "issue_number", "issue_url", "reply_ts", "attempts", "last_error", "next_attempt_at", "lease_until",
+  "create_attempts", "reconcile_clean", "last_reconcile_at", "creator_login", "first_create_at", "target_repo",
 ] as const;
+// Extra conditions a CAS can carry: the counters its caller decided on. A caller working from a stale read loses.
+export type Expect = Partial<Pick<Item, "create_attempts" | "reconcile_clean">>;
+const EXPECTABLE = ["create_attempts", "reconcile_clean"] as const;
 export type Patch = Partial<Pick<Item, (typeof PATCHABLE)[number]>>;
 
 export function openStore(path: string, { now = Date.now }: { now?: () => number } = {}) {
   const db = new DatabaseSync(path);
   db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;"); // timeout first: switching to WAL takes a lock
   db.exec(SCHEMA);
+  const have = new Set((db.prepare("PRAGMA table_info(items)").all() as { name: string }[]).map((c) => c.name));
+  for (const [name, type] of LATER_COLUMNS) if (!have.has(name)) db.exec(`ALTER TABLE items ADD COLUMN ${name} ${type}`); // names are fixed constants
 
   // BEGIN IMMEDIATE takes the write lock up front, so two connections (or processes) serialise here.
   function tx<T>(fn: () => T): T {
@@ -112,16 +124,29 @@ export function openStore(path: string, { now = Date.now }: { now?: () => number
     // A lost CAS still leaves the event recorded (it was received and handled, as "nothing to do"); only a new
     // event can win, so a redelivery never applies twice. Callers check authorisation BEFORE passing an event.
     // "applied" is the only result that licenses the caller's next step. A thrown error (SQLITE_BUSY) means not applied.
-    transition(a: { id: number; from: State; to: State; patch?: Patch; event?: EventMeta }): TransitionResult {
+    transition(a: { id: number; from: State; to: State; patch?: Patch; event?: EventMeta; expect?: Expect }): TransitionResult {
       if (!canTransition(a.from, a.to)) throw new Error(`illegal transition ${a.from} -> ${a.to}`);
       const cols = PATCHABLE.filter((c) => a.patch?.[c] !== undefined);
-      const sql = `UPDATE items SET state = :to, updated_at = :at${cols.map((c) => `, ${c} = :${c}`).join("")} WHERE id = :id AND state = :from`;
+      const exp = EXPECTABLE.filter((c) => a.expect?.[c] !== undefined);
+      const sql = `UPDATE items SET state = :to, updated_at = :at${cols.map((c) => `, ${c} = :${c}`).join("")} WHERE id = :id AND state = :from${exp.map((c) => ` AND ${c} = :x_${c}`).join("")}`;
       return tx(() => {
         if (a.event && !recordInTx(a.event)) return "event_seen";
         const params: Record<string, string | number | null> = { to: a.to, at: now(), id: a.id, from: a.from };
         for (const c of cols) params[c] = a.patch![c] as string | number | null;
+        for (const c of exp) params[`x_${c}`] = a.expect![c]!;
         return Number(prepared(sql).run(params).changes) === 1 ? "applied" : "cas_lost";
       });
+    },
+
+    // A guarded in-place write: the patch lands only while the item is still in `state`, and the state never changes.
+    // Used for bookkeeping (attempts, reconciliation counters) that must not race a transition.
+    update(a: { id: number; state: State; patch: Patch }): boolean {
+      const cols = PATCHABLE.filter((c) => a.patch[c] !== undefined);
+      if (cols.length === 0) return false;
+      const sql = `UPDATE items SET updated_at = :at${cols.map((c) => `, ${c} = :${c}`).join("")} WHERE id = :id AND state = :state`;
+      const params: Record<string, string | number | null> = { at: now(), id: a.id, state: a.state };
+      for (const c of cols) params[c] = a.patch[c] as string | number | null;
+      return tx(() => Number(prepared(sql).run(params).changes) === 1);
     },
 
     getItem,
