@@ -34,6 +34,13 @@ npm run typecheck
   - `npm run items -- resolve <id> --confirm-absent --by <you> --reason "..."` when you checked and there is no issue (once per item; the agent then files it)
   - `npm run items -- resolve <id> --drop --by <you> --reason "..."` to close it without an issue
 
+### Known limits of recovery
+
+- Start-up catch-up reads channel messages only: thread replies, edits and deletions made while the agent was down are not seen. It feeds at most 1000 messages per channel, oldest first, and logs how many it dropped.
+- `resolve --confirm-absent` is refused for items no approver approved and for `duplicate_marker` parks; use `--drop` or `--adopt` there.
+- The 24-hour give-up clock runs from when the message was received, not from when it was approved.
+- Nothing here has run against live Slack, GitHub or Groq.
+
 ## Layout
 
 - `src/` application code

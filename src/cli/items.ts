@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { loadRegistry, type Registry } from "../registry.js";
@@ -42,7 +43,7 @@ export function runCli(argv: string[], env: Env): number {
   }
 
   const id = Number(rawId);
-  if (!Number.isInteger(id) || id <= 0) return usage("an item id (a positive whole number) is required");
+  if (!/^\d+$/.test(rawId ?? "") || !Number.isSafeInteger(id) || id <= 0) return usage("an item id (a positive whole number) is required");
 
   if (cmd === "show") {
     const i = store.getItem(id);
@@ -80,7 +81,8 @@ export function runCli(argv: string[], env: Env): number {
 }
 
 // Entry point for `npm run items`. Not run when imported by tests.
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
+  process.umask(0o077); // a database this creates holds message text: owner only
   const store = openStore(dbPath());
   const code = runCli(process.argv.slice(2), { store, registry: loadRegistry("registry.json"), out: (l) => console.log(l), now: Date.now });
   store.close();

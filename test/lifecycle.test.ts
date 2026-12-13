@@ -41,6 +41,15 @@ describe("acquireLock (single instance, plan section 9)", () => {
     expect(readFileSync(p, "utf8")).toBe("111\n");
   });
 
+  it("a lock naming our own pid is a leftover of a crashed run (containers reuse pid 1), not a second instance", () => {
+    const p = lockPath();
+    writeFileSync(p, "111\n");
+    const lock = acquireLock(p, { pid: 111, isAlive: () => true });
+    expect(readFileSync(p, "utf8").trim()).toBe("111");
+    lock.release();
+    expect(existsSync(p)).toBe(false);
+  });
+
   it("leaves no temp files behind", () => {
     const p = lockPath();
     const lock = acquireLock(p, { pid: 111, isAlive: () => false });

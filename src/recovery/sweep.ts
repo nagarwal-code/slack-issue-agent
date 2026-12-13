@@ -1,10 +1,11 @@
 import type { Item } from "../store/store.js";
-import { fileIssue, note, postProposal, proposeItem, processItem, replyIssue, type Deps } from "../slack/handlers.js";
+import { applyExistingApproval, fileIssue, note, postProposal, proposeItem, processItem, replyIssue, type Deps } from "../slack/handlers.js";
 import { BACKOFF_BASE_MS, BACKOFF_CAP_MS, EXPIRY_MS, GIVE_UP_MS, LEASE_MS, MAX_COUNTED_FAILURES, STALE_MS } from "./config.js";
 import { reconcileItem } from "./reconcile.js";
 
 // startupBefore: at startup, items last touched before this moment predate the process, so no live handler holds them.
-type Opts = { startupBefore?: number; random?: () => number };
+// stopped: checked between items, so shutdown waits for at most the item in flight.
+type Opts = { startupBefore?: number; random?: () => number; stopped?: () => boolean };
 type Accounted = "received" | "classified" | "proposal_posting" | "approved" | "issue_created";
 const ACCOUNTED: readonly string[] = ["received", "classified", "proposal_posting", "approved", "issue_created"];
 
@@ -13,15 +14,18 @@ const ACCOUNTED: readonly string[] = ["received", "classified", "proposal_postin
  * `fileIssue` (the approved -> issue_creating CAS), `reconcileItem` and `replyIssue`. It never calls createIssue itself.
  * Each item is leased first, so the sweeper never works on an item a live worker holds.
  */
-export async function sweepOnce(d: Deps, { startupBefore, random = Math.random }: Opts = {}): Promise<void> {
-  const now = (d.now ?? Date.now)();
-  for (const item of d.store.listSweepable(now)) {
+export async function sweepOnce(d: Deps, { startupBefore, random = Math.random, stopped = () => false }: Opts = {}): Promise<void> {
+  const clock = () => (d.now ?? Date.now)();
+  for (const item of d.store.listSweepable(clock())) {
+    if (stopped()) return;
+    // A pass can take minutes in an outage: every timestamp is read when it is used, never carried over from the pass start.
+    const now = clock();
     if (!d.store.claim({ id: item.id, state: item.state, now, until: now + LEASE_MS })) continue;
     try {
       await recover(d, item, now, startupBefore, random);
     } catch (e) {
       d.log.error({ reason: "sweep_item_failed", itemId: item.id, err: String(e) });
-      if (ACCOUNTED.includes(item.state)) account(d, item.id, item.state as Accounted, now, random, "outage");
+      if (ACCOUNTED.includes(item.state)) account(d, item.id, item.state as Accounted, clock(), random, "outage");
     } finally {
       d.store.release(item.id);
     }
@@ -36,6 +40,8 @@ async function recover(d: Deps, item: Item, now: number, startupBefore: number |
   switch (item.state) {
     case "proposed":
       if (now - item.updated_at >= EXPIRY_MS) d.store.transition({ id: item.id, from: "proposed", to: "expired" });
+      // Predates this process: an approval may have been lost between storing the proposal and reading its reactions.
+      else if (startupBefore !== undefined && item.updated_at < startupBefore) await applyExistingApproval(d, item.id);
       return;
     case "issue_creating":
       await reconcileItem(d, item.id); // its own schedule (settle and spacing), not the backoff
@@ -58,15 +64,15 @@ async function recover(d: Deps, item: Item, now: number, startupBefore: number |
     default:
       return;
   }
-  if (idle) await settle(d, item, now, random);
+  if (idle) await settle(d, item, random);
 }
 
 // After a resumed step: if the item has not moved, the step failed. Count it by kind, back off, and give up when due.
-async function settle(d: Deps, before: Item, now: number, random: () => number): Promise<void> {
+async function settle(d: Deps, before: Item, random: () => number): Promise<void> {
   const after = d.store.getItem(before.id);
   if (!after || after.state !== before.state) return; // progress
   const kind = after.last_error?.startsWith("error:") ? "error" : "outage";
-  account(d, after.id, after.state as Accounted, now, random, kind);
+  account(d, after.id, after.state as Accounted, (d.now ?? Date.now)(), random, kind);
 }
 
 function account(d: Deps, id: number, state: Accounted, now: number, random: () => number, kind: "outage" | "error"): void {

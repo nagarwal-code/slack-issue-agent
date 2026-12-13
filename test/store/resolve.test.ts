@@ -60,6 +60,26 @@ describe("resolve: the only way out of needs_human (plan section 4)", () => {
     expect(store.getItem(id)?.state).toBe("needs_human");
   });
 
+  it("confirm_absent is refused for an item no approver ever approved, and when a duplicate is known to exist", () => {
+    const store = openStore(tempDbPath());
+    const r = store.ingest(msg({ messageTs: "1700000000.000900" }));
+    if (r.kind !== "new") throw new Error("expected new");
+    store.transition({ id: r.item.id, from: "received", to: "needs_human", patch: { last_error: "stored_triage_invalid" } });
+    expect(store.resolve({ id: r.item.id, action: "confirm_absent", ...who })).toEqual({ ok: false, reason: "never_approved" });
+
+    const other = openStore(tempDbPath());
+    const dup = parked(other, { last_error: "duplicate_marker" });
+    expect(other.resolve({ id: dup, action: "confirm_absent", ...who })).toEqual({ ok: false, reason: "duplicate_exists" });
+    expect(other.resolve({ id: dup, action: "drop", ...who })).toEqual({ ok: true });
+  });
+
+  it("adopt restarts the failure accounting, so the reply retries start at the short backoff", () => {
+    const store = openStore(tempDbPath());
+    const id = parked(store, { attempts: 5, outages: 3, next_attempt_at: 99, last_error: "retry_limit" });
+    store.resolve({ id, action: "adopt", issueNumber: 3, issueUrl: "https://github.com/o/r/issues/3", ...who });
+    expect(store.getItem(id)).toMatchObject({ attempts: 0, outages: 0, next_attempt_at: null, last_error: null });
+  });
+
   it("drop: moves to ignored", () => {
     const store = openStore(tempDbPath());
     const id = parked(store);

@@ -208,7 +208,7 @@ export async function postProposal(d: Deps, id: number): Promise<void> {
 
 // An approver may react after the proposal is posted but before its ts is stored; that reaction found no proposal and was
 // dropped. Slack still has it, so look once (a failed read is logged; the sweeper does not re-read) and apply an approver's ✅ through the same CAS as a live reaction.
-async function applyExistingApproval(d: Deps, id: number): Promise<void> {
+export async function applyExistingApproval(d: Deps, id: number): Promise<void> {
   const item = d.store.getItem(id);
   if (!item || item.state !== "proposed" || !item.proposal_ts) return;
   let reactions;

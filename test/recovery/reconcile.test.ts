@@ -250,3 +250,19 @@ describe("replyIssue (reply-only recovery, plan section 4)", () => {
     expect(w.slack.posts).toHaveLength(before);
   });
 });
+
+describe("operator confirm-absent through to the next create", () => {
+  it("allows exactly one more createIssue, and a further ambiguous outcome is not retried again", async () => {
+    const { w, id, github } = await ambiguous();
+    github.listings.push(none);
+    w.store.transition({ id, from: "issue_creating", to: "needs_human", patch: { last_error: "reconcile_incomplete" } });
+    expect(w.store.resolve({ id, action: "confirm_absent", actor: "op", reason: "checked by hand" })).toEqual({ ok: true });
+    expect(github.calls).toHaveLength(1);
+    await fileIssue(w.deps, id); // the sweeper's path for an approved item
+    expect(github.calls).toHaveLength(2);
+    expect(w.store.getItem(id)?.state).toBe("issue_creating");
+    expect(w.store.resolve({ id, action: "confirm_absent", actor: "op", reason: "again" })).toMatchObject({ ok: false });
+    expect(github.calls).toHaveLength(2);
+  });
+});
+

@@ -36,7 +36,7 @@ export type Item = {
   updated_at: number;
 };
 
-export type ResolveResult = { ok: true } | { ok: false; reason: "not_found" | "not_needs_human" | "issue_number_stored" | "confirm_absent_already_used" | "actor_and_reason_required" | "bad_issue_number" };
+export type ResolveResult = { ok: true } | { ok: false; reason: "not_found" | "not_needs_human" | "issue_number_stored" | "confirm_absent_already_used" | "actor_and_reason_required" | "bad_issue_number" | "never_approved" | "duplicate_exists" };
 export type AuditRow = { id: number; item_id: number; actor: string; action: string; reason: string; from_state: string; to_state: string; at: number };
 export type EventMeta = { eventId: string; teamId: string; type: string };
 export type MessageEvent = EventMeta & { channelId: string; messageTs: string; threadTs?: string; author: string; text: string };
@@ -67,7 +67,14 @@ export function openStore(path: string, { now = Date.now }: { now?: () => number
   db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;"); // timeout first: switching to WAL takes a lock
   db.exec(SCHEMA);
   const have = new Set((db.prepare("PRAGMA table_info(items)").all() as { name: string }[]).map((c) => c.name));
-  for (const [name, type] of LATER_COLUMNS) if (!have.has(name)) db.exec(`ALTER TABLE items ADD COLUMN ${name} ${type}`); // names are fixed constants
+  for (const [name, type] of LATER_COLUMNS) {
+    if (have.has(name)) continue;
+    try {
+      db.exec(`ALTER TABLE items ADD COLUMN ${name} ${type}`); // names are fixed constants
+    } catch (e) {
+      if (!/duplicate column/i.test(String(e))) throw e; // another process migrated the same file first
+    }
+  }
 
   // BEGIN IMMEDIATE takes the write lock up front, so two connections (or processes) serialise here.
   function tx<T>(fn: () => T): T {
@@ -188,11 +195,14 @@ export function openStore(path: string, { now = Date.now }: { now?: () => number
         let patch: Patch = {};
         if (a.action === "adopt") {
           to = "issue_created";
-          patch = { issue_number: a.issueNumber!, issue_url: a.issueUrl! };
+          patch = { issue_number: a.issueNumber!, issue_url: a.issueUrl!, attempts: 0, outages: 0, next_attempt_at: null, last_error: null };
         } else if (a.action === "drop") {
           to = "ignored";
         } else {
           if (item.issue_number !== null) return { ok: false as const, reason: "issue_number_stored" as const };
+          // Only an item an approver approved may be filed again, and never when we already know a duplicate exists.
+          if (item.approved_by === null) return { ok: false as const, reason: "never_approved" as const };
+          if (item.last_error === "duplicate_marker") return { ok: false as const, reason: "duplicate_exists" as const };
           const used = prepared("SELECT COUNT(*) AS n FROM audit WHERE item_id = :id AND action = 'confirm_absent'").get({ id: a.id }) as { n: number };
           if (Number(used.n) > 0) return { ok: false as const, reason: "confirm_absent_already_used" as const };
           to = "approved";

@@ -81,7 +81,7 @@ async function main() {
   // Startup order (plan section 9): catch up on what was missed, then recover stuck items, then sweep on a timer.
   const caught = await catchUp(deps, { max: CATCHUP_MAX });
   await sweepOnce(deps, { startupBefore });
-  sweeper = startSweeper(() => sweepOnce(deps), SWEEP_INTERVAL_MS, logger);
+  sweeper = startSweeper((stopped) => sweepOnce(deps, { stopped }), SWEEP_INTERVAL_MS, logger);
   logger.info({ channels: settings.channels.length, approvers: settings.approvers.length, caughtUp: caught.fed }, "slack agent running");
 }
 

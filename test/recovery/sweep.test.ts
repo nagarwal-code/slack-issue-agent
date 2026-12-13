@@ -340,3 +340,53 @@ describe("failure accounting (plan section 9)", () => {
     expect(w.store.getItem(first)?.lease_until).toBeNull();
   });
 });
+
+describe("sweepOnce: review fixes", () => {
+  it("backoff is measured from when the item failed, not from when the pass began", async () => {
+    const w = world();
+    const failedAt: number[] = [];
+    w.deps.triage = async () => { w.clock.t += 10 * MIN; failedAt.push(w.clock.t); throw new TriageFailed("rate_limited"); }; // a slow, failing call
+    const ids = [received(w, "1700000000.000100"), received(w, "1700000000.000200")];
+    w.clock.t += 61_000;
+    await sweepOnce(w.deps, noJitter);
+    ids.forEach((id, i) => expect(w.store.getItem(id)!.next_attempt_at).toBe(failedAt[i]! + 30_000));
+  });
+
+  it("stops between items when asked, leaving the rest for the next pass", async () => {
+    const w = world();
+    const ids = [received(w, "1700000000.000100"), received(w, "1700000000.000200")];
+    w.clock.t += 61_000;
+    let calls = 0;
+    await sweepOnce(w.deps, { ...noJitter, stopped: () => calls++ > 0 });
+    expect(ids.map((id) => state(w, id))).toEqual(["proposed", "received"]);
+  });
+
+  it("at startup, a proposed item whose approval was lost to a crash is approved from the reaction Slack still holds", async () => {
+    const w = world();
+    const run = persist(w.deps, msgBody({ ts: TS }));
+    await run!();
+    const id = w.store.getByMessage(CHANNEL, TS)!.id;
+    const proposalTs = w.store.getItem(id)!.proposal_ts!;
+    expect(state(w, id)).toBe("proposed");
+    w.slack.reactions.set(`${CHANNEL}|${proposalTs}`, [{ name: "white_check_mark", users: [APPROVER] }]);
+    w.clock.t += 1000;
+    await sweepOnce(w.deps, { ...noJitter, startupBefore: w.clock.t });
+    expect(w.store.getItem(id)).toMatchObject({ state: "replied", approved_by: APPROVER });
+    expect(w.github.calls).toHaveLength(1);
+    await sweepOnce(w.deps, { ...noJitter, startupBefore: w.clock.t });
+    expect(w.github.calls).toHaveLength(1);
+  });
+
+  it("a proposed item without a reaction, or one that arrived after startup, is left alone", async () => {
+    const w = world();
+    const run = persist(w.deps, msgBody({ ts: TS }));
+    await run!();
+    const id = w.store.getByMessage(CHANNEL, TS)!.id;
+    const proposalTs = w.store.getItem(id)!.proposal_ts!;
+    w.slack.reactions.set(`${CHANNEL}|${proposalTs}`, [{ name: "white_check_mark", users: [APPROVER] }]);
+    await sweepOnce(w.deps, { ...noJitter, startupBefore: w.clock.t }); // updated_at is not before startup
+    expect(state(w, id)).toBe("proposed");
+    expect(w.github.calls).toHaveLength(0);
+  });
+});
+

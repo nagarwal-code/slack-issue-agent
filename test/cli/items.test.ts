@@ -71,7 +71,7 @@ describe("items resolve", () => {
 
   it("--confirm-absent and --drop work, and exactly one action is required", () => {
     const store = openStore(tempDbPath());
-    const a = parked(store);
+    const a = parked(store, { extra: { last_error: "reconcile_incomplete" } });
     expect(cli(store, ["resolve", String(a), "--confirm-absent", "--by", "n", "--reason", "r"]).code).toBe(0);
     expect(store.getItem(a)?.state).toBe("approved");
     const b = (() => { const r = store.ingest(msg({ eventId: "E9", messageTs: "1700000009.000100" })); return r.kind === "new" ? parked2(store, r.item.id) : 0; })();
@@ -91,6 +91,14 @@ describe("items resolve", () => {
     expect(store.audit(id)).toHaveLength(0);
   });
 
+  it("refuses --confirm-absent when a duplicate is known, and says why", () => {
+    const store = openStore(tempDbPath());
+    const id = parked(store);
+    const r = cli(store, ["resolve", String(id), "--confirm-absent", "--by", "n", "--reason", "r"]);
+    expect(r.code).toBe(1);
+    expect(r.text).toContain("duplicate_exists");
+  });
+
   it("explains a refusal and exits 1", () => {
     const store = openStore(tempDbPath());
     const id = parked(store, { extra: { issue_number: 5, issue_url: "https://github.com/o/r/issues/5" } });
@@ -99,7 +107,7 @@ describe("items resolve", () => {
     expect(r.text).toContain("issue_number_stored");
   });
 
-  it.each([["abc"], ["0"], ["-3"], ["1.5"]])("rejects a bad item id %s", (bad) => {
+  it.each([["abc"], ["0"], ["-3"], ["1.5"], ["0x10"], ["1e2"], [" 7"]])("rejects a bad item id %s", (bad) => {
     const store = openStore(tempDbPath());
     expect(cli(store, ["resolve", bad, "--drop", "--by", "n", "--reason", "r"]).code).toBe(2);
   });
