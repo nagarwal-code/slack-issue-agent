@@ -1,0 +1,41 @@
+import { states } from "./states.js";
+
+const stateList = states.map((s) => `'${s}'`).join(", ");
+
+export const SCHEMA = `
+CREATE TABLE IF NOT EXISTS events (
+  event_id    TEXT PRIMARY KEY,
+  team_id     TEXT NOT NULL,
+  type        TEXT NOT NULL,
+  received_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS items (
+  id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+  channel_id          TEXT NOT NULL,
+  message_ts          TEXT NOT NULL,
+  thread_ts           TEXT,
+  author              TEXT NOT NULL,
+  text                TEXT NOT NULL,
+  state               TEXT NOT NULL CHECK (state IN (${stateList})),
+  triage_json         TEXT,
+  project             TEXT,
+  kind                TEXT,
+  issue_title         TEXT,
+  issue_body          TEXT,
+  proposal_ts         TEXT,
+  approved_by         TEXT,
+  creating_started_at INTEGER,
+  issue_number        INTEGER,
+  issue_url           TEXT,
+  reply_ts            TEXT,
+  attempts            INTEGER NOT NULL DEFAULT 0,
+  last_error          TEXT,
+  next_attempt_at     INTEGER,
+  lease_until         INTEGER,
+  created_at          INTEGER NOT NULL,
+  updated_at          INTEGER NOT NULL,
+  UNIQUE (channel_id, message_ts)
+);
+-- A reaction counts only on a bot proposal, found through this index.
+CREATE UNIQUE INDEX IF NOT EXISTS items_proposal ON items (channel_id, proposal_ts) WHERE proposal_ts IS NOT NULL;
+`;
