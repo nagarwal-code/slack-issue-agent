@@ -22,8 +22,9 @@ export function parseCases(jsonl: string, registryKeys: string[]): EvalCase[] {
   return out;
 }
 
-export const registryKeys = (): string[] =>
-  Object.keys(JSON.parse(readFileSync(new URL("./registry.fixture.json", import.meta.url), "utf8")) as object);
+export const registryFixture = (): Record<string, string> =>
+  JSON.parse(readFileSync(new URL("./registry.fixture.json", import.meta.url), "utf8")) as Record<string, string>;
+export const registryKeys = (): string[] => Object.keys(registryFixture());
 
 export const loadSplit = (split: "dev" | "holdout"): EvalCase[] =>
   parseCases(readFileSync(new URL(`./cases/${split}.jsonl`, import.meta.url), "utf8"), registryKeys());

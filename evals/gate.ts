@@ -2,7 +2,7 @@ import type { Report } from "./metrics.js";
 
 export type Baseline = { minBinaryF1?: number; minKindMacroF1?: number; minProjectMacroF1?: number };
 
-// Hard rules always apply. Baseline thresholds apply only when a baseline file exists (set after the first Sonnet runs).
+// Hard rules always apply. Baseline thresholds apply only when a baseline file exists (set after the first live model runs).
 export function gate(r: Report, baseline: Baseline = {}) {
   const failures: string[] = [];
   if (r.schemaValidity < 1) failures.push(`schema validity ${r.schemaValidity.toFixed(2)} < 1`);

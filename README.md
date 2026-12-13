@@ -1,8 +1,8 @@
 # Slack Issue Tracking Agent
 
-Reads messages from a Slack test channel, uses Claude to find actionable bugs and tasks, proposes a GitHub issue in-thread, and files it after an authorised ✅. A learning project.
+Reads messages from a Slack test channel, uses an LLM (Groq) to find actionable bugs and tasks, proposes a GitHub issue in-thread, and files it after an authorised ✅. A learning project.
 
-**Status:** step 1 of 9 (scaffold). No Slack, GitHub or Claude integration yet.
+**Status:** step 1 of 9 (scaffold). No Slack or GitHub integration yet.
 
 - Plan: [docs/plan.md](docs/plan.md)
 - Terms: [GLOSSARY.md](GLOSSARY.md)
