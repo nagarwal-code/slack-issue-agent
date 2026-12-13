@@ -23,8 +23,9 @@ describe("states for recovery (plan sections 3, 4, 9)", () => {
     for (const s of ["received", "classified", "proposal_posting", "approved"] as const) expect(canTransition(s, "needs_human"), s).toBe(true);
   });
 
-  it("needs_human has no exits yet: the operator command adds them with its own authorisation", () => {
-    for (const to of ["issue_created", "approved", "ignored", "issue_creating", "replied"] as const) expect(canTransition("needs_human", to), to).toBe(false);
+  it("needs_human has exactly the three operator exits, and a create still always passes through approved", () => {
+    for (const to of ["issue_created", "approved", "ignored"] as const) expect(canTransition("needs_human", to), to).toBe(true);
+    for (const to of ["issue_creating", "replied", "proposed", "failed"] as const) expect(canTransition("needs_human", to), to).toBe(false);
   });
 
   it("still refuses the shortcuts", () => {

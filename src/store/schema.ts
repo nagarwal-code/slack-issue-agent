@@ -43,6 +43,17 @@ CREATE TABLE IF NOT EXISTS items (
   updated_at          INTEGER NOT NULL,
   UNIQUE (channel_id, message_ts)
 );
+-- One row per operator action on a parked item: who, what, why, when.
+CREATE TABLE IF NOT EXISTS audit (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  item_id    INTEGER NOT NULL,
+  actor      TEXT NOT NULL,
+  action     TEXT NOT NULL,
+  reason     TEXT NOT NULL,
+  from_state TEXT NOT NULL,
+  to_state   TEXT NOT NULL,
+  at         INTEGER NOT NULL
+);
 -- A reaction counts only on a bot proposal, found through this index.
 CREATE UNIQUE INDEX IF NOT EXISTS items_proposal ON items (channel_id, proposal_ts) WHERE proposal_ts IS NOT NULL;
 `;

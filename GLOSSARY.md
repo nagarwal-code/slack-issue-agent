@@ -22,3 +22,7 @@
 - **CAS (compare-and-swap)**: `UPDATE items SET state=:to WHERE id=:id AND state=:from`. The only way an item changes state (`store.transition`); it returns true only for the one caller whose update changed the row.
 - **Approver**: a Slack user id listed in `config.json` `approvers`. Only their ✅ on a proposal can start filing an issue.
 - **Post-ack job**: the work that runs after an event is persisted and acked (triage, posting, filing). Safe to run twice, because every step is a CAS.
+- **Lease**: `lease_until` on an item, taken by CAS before the sweeper works on it, so it never touches an item a live worker holds.
+- **Reconciliation**: deciding an `issue_creating` item whose create outcome was ambiguous, by listing the repo's issues and matching the marker. Never a blind retry (plan section 4).
+- **Parked**: an item in `needs_human`. It leaves only through `store.resolve`, the operator command, which writes an audit row.
+- **Ref line**: the last line of every proposal, `slack-ref:{channel}:{ts}`, which recovery searches for to tell a landed proposal from a missing one.

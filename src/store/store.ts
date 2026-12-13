@@ -36,6 +36,8 @@ export type Item = {
   updated_at: number;
 };
 
+export type ResolveResult = { ok: true } | { ok: false; reason: "not_found" | "not_needs_human" | "issue_number_stored" | "confirm_absent_already_used" | "actor_and_reason_required" | "bad_issue_number" };
+export type AuditRow = { id: number; item_id: number; actor: string; action: string; reason: string; from_state: string; to_state: string; at: number };
 export type EventMeta = { eventId: string; teamId: string; type: string };
 export type MessageEvent = EventMeta & { channelId: string; messageTs: string; threadTs?: string; author: string; text: string };
 
@@ -57,6 +59,8 @@ const PATCHABLE = [
 export type Expect = Partial<Pick<Item, "create_attempts" | "reconcile_clean">>;
 const EXPECTABLE = ["create_attempts", "reconcile_clean"] as const;
 export type Patch = Partial<Pick<Item, (typeof PATCHABLE)[number]>>;
+
+export const dbPath = (): string => process.env.DB_PATH ?? "agent.db";
 
 export function openStore(path: string, { now = Date.now }: { now?: () => number } = {}) {
   const db = new DatabaseSync(path);
@@ -127,6 +131,7 @@ export function openStore(path: string, { now = Date.now }: { now?: () => number
     // "applied" is the only result that licenses the caller's next step. A thrown error (SQLITE_BUSY) means not applied.
     transition(a: { id: number; from: State; to: State; patch?: Patch; event?: EventMeta; expect?: Expect }): TransitionResult {
       if (!canTransition(a.from, a.to)) throw new Error(`illegal transition ${a.from} -> ${a.to}`);
+      if (a.from === "needs_human") throw new Error("needs_human is left only through store.resolve (the operator command)");
       const cols = PATCHABLE.filter((c) => a.patch?.[c] !== undefined);
       const exp = EXPECTABLE.filter((c) => a.expect?.[c] !== undefined);
       const sql = `UPDATE items SET state = :to, updated_at = :at${cols.map((c) => `, ${c} = :${c}`).join("")} WHERE id = :id AND state = :from${exp.map((c) => ` AND ${c} = :x_${c}`).join("")}`;
@@ -165,6 +170,43 @@ export function openStore(path: string, { now = Date.now }: { now?: () => number
       ).all({ now }) as Item[],
     maxMessageTs: (channelId: string) =>
       ((prepared("SELECT MAX(message_ts) AS ts FROM items WHERE channel_id = :channelId").get({ channelId }) as { ts: string | null }).ts) ?? undefined,
+
+    // The operator command's exit from needs_human (plan section 4): one transaction with an audit row. Nothing else leaves
+    // needs_human. `confirm_absent` asserts the issue does not exist, so it is refused when a number is stored and allowed once.
+    resolve(a: { id: number; action: "adopt" | "confirm_absent" | "drop"; actor: string; reason: string; issueNumber?: number; issueUrl?: string }): ResolveResult {
+      const actor = a.actor.trim().slice(0, 80);
+      const reason = a.reason.trim().slice(0, 500);
+      if (!actor || !reason) return { ok: false, reason: "actor_and_reason_required" };
+      if (a.action === "adopt" && !(Number.isInteger(a.issueNumber) && a.issueNumber! > 0 && a.issueUrl)) return { ok: false, reason: "bad_issue_number" };
+      return tx(() => {
+        const item = getItem(a.id);
+        if (!item) return { ok: false as const, reason: "not_found" as const };
+        if (item.state !== "needs_human") return { ok: false as const, reason: "not_needs_human" as const };
+        let to: State;
+        let patch: Patch = {};
+        if (a.action === "adopt") {
+          to = "issue_created";
+          patch = { issue_number: a.issueNumber!, issue_url: a.issueUrl! };
+        } else if (a.action === "drop") {
+          to = "ignored";
+        } else {
+          if (item.issue_number !== null) return { ok: false as const, reason: "issue_number_stored" as const };
+          const used = prepared("SELECT COUNT(*) AS n FROM audit WHERE item_id = :id AND action = 'confirm_absent'").get({ id: a.id }) as { n: number };
+          if (Number(used.n) > 0) return { ok: false as const, reason: "confirm_absent_already_used" as const };
+          to = "approved";
+          patch = { approved_by: `operator:${actor}`, reconcile_clean: 0, last_reconcile_at: null, next_attempt_at: null };
+        }
+        const cols = PATCHABLE.filter((c) => patch[c] !== undefined);
+        const sql = `UPDATE items SET state = :to, updated_at = :at${cols.map((c) => `, ${c} = :${c}`).join("")} WHERE id = :id AND state = 'needs_human'`;
+        const params: Record<string, string | number | null> = { to, at: now(), id: a.id };
+        for (const c of cols) params[c] = patch[c] as string | number | null;
+        if (Number(prepared(sql).run(params).changes) !== 1) return { ok: false as const, reason: "not_needs_human" as const };
+        prepared("INSERT INTO audit (item_id, actor, action, reason, from_state, to_state, at) VALUES (:id, :actor, :action, :reason, 'needs_human', :to, :at)").run({ id: a.id, actor, action: a.action, reason, to, at: now() });
+        return { ok: true as const };
+      });
+    },
+    audit: (itemId: number) => prepared("SELECT * FROM audit WHERE item_id = :id ORDER BY id").all({ id: itemId }) as AuditRow[],
+    listParked: () => prepared("SELECT * FROM items WHERE state = 'needs_human' ORDER BY id").all() as Item[],
 
     getItem,
     getByMessage,

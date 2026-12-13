@@ -47,7 +47,7 @@ describe("transition is a compare-and-swap (plan section 3)", () => {
   it("cannot create an issue without passing through approved, and terminal states have no exits", () => {
     expect(canTransition("proposed", "issue_creating")).toBe(false);
     expect(canTransition("approved", "issue_creating")).toBe(true);
-    for (const s of ["replied", "triage_failed", "expired", "ignored", "failed", "needs_human"] as const) {
+    for (const s of ["replied", "triage_failed", "expired", "ignored", "failed"] as const) {
       for (const to of states) expect(canTransition(s, to), `${s} -> ${to}`).toBe(false);
     }
   });

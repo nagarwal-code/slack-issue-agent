@@ -2,7 +2,7 @@
 
 Reads messages from a Slack test channel, uses an LLM (Groq) to find actionable bugs and tasks, proposes a GitHub issue in-thread, and files it after an authorised ✅. A learning project.
 
-**Status:** steps 1 to 6 built (scaffold, evals, triage, registry and GitHub client, SQLite state machine, Slack wiring). Failure recovery, reconciliation and the startup catch-up (step 7) are not built yet. The agent has not been run against live Slack or GitHub.
+**Status:** steps 1 to 7 built (scaffold, evals, triage, registry and GitHub client, SQLite state machine, Slack wiring, recovery and reconciliation). Not built: the Groq pre-filter, cost and trace logging (step 8), hosting. The agent has not been run against live Slack or GitHub.
 
 - Plan: [docs/plan.md](docs/plan.md)
 - Terms: [GLOSSARY.md](GLOSSARY.md)
@@ -24,11 +24,23 @@ npm run typecheck
 2. Slack setup: `./scripts/slack-setup-wizard.sh` walks you through creating the app from `slack-app-manifest.yaml`, the two tokens (typed hidden) and `config.json`. Or copy `config.example.json` to `config.json` and fill in the channel and approver ids by hand.
 3. `npm run start`. A missing or malformed variable stops it at startup with a message that names the variable and never prints a value.
 
+## Operating it
+
+- A second instance is refused (`agent.lock`). `SIGINT` and `SIGTERM` stop the sweeper, close the socket, wait for jobs in flight, and exit.
+- On start it catches up on messages missed while it was down (only in channels that already have a stored message), recovers stuck items, then sweeps every 30 seconds.
+- Items it cannot settle are parked as `needs_human`, and a note says so in the thread. Inspect and resolve them:
+  - `npm run items -- list` and `npm run items -- show <id>` (never print the message text; the `show` output gives the marker to search the repo for)
+  - `npm run items -- resolve <id> --adopt <issue-number> --by <you> --reason "..."` when the issue exists
+  - `npm run items -- resolve <id> --confirm-absent --by <you> --reason "..."` when you checked and there is no issue (once per item; the agent then files it)
+  - `npm run items -- resolve <id> --drop --by <you> --reason "..."` to close it without an issue
+
 ## Layout
 
 - `src/` application code
 - `test/` Vitest tests
 - `evals/` classification eval dataset and runner (step 2)
 - `src/slack/` Slack wiring: a receiver that persists before it acks, handlers, and the settings (allowlist and approvers)
+- `src/recovery/` reconciliation, the sweeper, startup catch-up
+- `src/cli/items.ts` the operator command
 - `src/store/` SQLite store and the compare-and-swap state machine
 - `docs/` plan and design notes

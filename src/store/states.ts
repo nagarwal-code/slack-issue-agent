@@ -15,8 +15,9 @@ const next: Record<State, readonly State[]> = {
   issue_creating: ["issue_created", "failed", "needs_human", "approved"], // approved: the one more attempt after clean reconciliation
   issue_created: ["replied"],
   needs_info: ["classified"],
-  // needs_human has no exits yet: the operator command (a later change) adds them with its own authorisation.
-  replied: [], triage_failed: [], expired: [], ignored: [], failed: [], needs_human: [],
+  // needs_human exits only through store.resolve (the operator command). store.transition refuses to leave it.
+  needs_human: ["issue_created", "approved", "ignored"],
+  replied: [], triage_failed: [], expired: [], ignored: [], failed: [],
 };
 
 export const canTransition = (from: State, to: State): boolean => next[from].includes(to);

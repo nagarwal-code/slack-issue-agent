@@ -10,7 +10,8 @@
     "typecheck": "tsc --noEmit",
     "eval": "node --env-file-if-exists=.env --import tsx evals/run.ts",
     "github:smoke": "node --env-file-if-exists=.env --import tsx scripts/github-smoke.ts",
-    "start": "node --env-file-if-exists=.env --import tsx src/main.ts"
+    "start": "node --env-file-if-exists=.env --import tsx src/main.ts",
+    "items": "node --env-file-if-exists=.env --import tsx src/cli/items.ts"
   },
   "type": "module",
   "private": "true",

@@ -181,7 +181,7 @@ A dropped reply increments a `reply_in_known_thread` counter, including replies 
 4. Registry plus the Octokit client against the throwaway repos. Uses `@octokit/rest` (no retry plugin), because the `octokit` meta package bundles auto-retry that would re-POST a create on a 5xx. Live check via `npm run github:smoke`, run by hand only.
 5. SQLite schema, the state machine, idempotency (section 2) and exact duplicates.
 6. Bolt wiring, the dry-run proposal, the allowlisted ✅ and the concurrent-approval CAS. Verify Bolt's ack behaviour here. **Verified (Bolt 5.2.0):** `App.processEvent` acks every Events API envelope before any listener or middleware runs, so persist-before-ack cannot be done in a Bolt listener. `src/slack/receiver.ts` wraps `SocketModeClient`: persist, then ack, then the job. Bolt's `App` is used only for its Web API client and lifecycle.
-7. Failure handling: crash recovery, reconciliation, `needs_human` with the operator command, and the startup catch-up.
+7. **Built (branch feature/recovery-reconciliation):** `src/recovery/{reconcile,sweep,catchup,loop}.ts`, `src/cli/items.ts`, `src/lifecycle/lock.ts`. Plan notes: ambiguous creates stay `issue_creating` and are reconciled after a 2 minute settle, with two clean listings 2 minutes apart before one more create; the listing uses the repo, creator login and start time recorded at the FIRST attempt; proposals end with a `Ref:` line so recovery can find them. Original item follows. Failure handling: crash recovery, reconciliation, `needs_human` with the operator command, and the startup catch-up.
 8. Observability: a per-message trace ID, and token and cost logging.
 9. Later: fuzzy duplicates, hooks, a registry MCP server and plugin, and permission-mode experiments.
 
