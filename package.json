@@ -10,7 +10,11 @@
     "typecheck": "tsc --noEmit",
     "eval": "node --env-file-if-exists=.env --import tsx evals/run.ts",
     "github:smoke": "node --env-file-if-exists=.env --import tsx scripts/github-smoke.ts",
-    "start": "node --env-file-if-exists=.env --import tsx src/main.ts"
+    "start": "node --env-file-if-exists=.env --import tsx src/main.ts",
+    "items": "node --env-file-if-exists=.env --import tsx src/cli/items.ts",
+    "check:groq": "env -u GROQ_API_KEY node --env-file-if-exists=.env --import tsx scripts/check.ts groq",
+    "check:slack": "node --env-file-if-exists=.env --import tsx scripts/check.ts slack",
+    "check:github": "node --env-file-if-exists=.env --import tsx scripts/check.ts github"
   },
   "type": "module",
   "private": "true",

@@ -6,10 +6,11 @@ const dev = loadSplit("dev");
 const hold = loadSplit("holdout");
 
 describe("dataset split", () => {
-  it("holdout is a quarter of the cases, give or take one", () => {
+  it("holdout is a quarter to two fifths of the cases (it must repeat every ambiguity theme with new wording)", () => {
     const total = dev.length + hold.length;
     expect(total).toBeGreaterThanOrEqual(40);
-    expect(Math.abs(hold.length - total / 4)).toBeLessThanOrEqual(1);
+    expect(hold.length / total).toBeGreaterThanOrEqual(0.25);
+    expect(hold.length / total).toBeLessThanOrEqual(0.4);
   });
   it("every category appears in both splits", () => {
     for (const cat of categories) {

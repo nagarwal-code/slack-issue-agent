@@ -1,14 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { buildIssueBody } from "../../src/github/index.js";
 import { loadRegistry } from "../../src/registry.js";
-import { persist, type Deps } from "../../src/slack/handlers.js";
+import { persist, persistChecked, type Deps } from "../../src/slack/handlers.js";
 import { openStore } from "../../src/store/store.js";
 import { TriageFailed } from "../../src/triage/triage.js";
 import { tempDbPath } from "../store/helpers.js";
 import { APPROVER, APPROVER2, AUTHOR, BOT, CHANNEL, fakeGitHub, fakeLog, fakeSlack, msgBody, output, reactionBody } from "./fakes.js";
 
 const registry = loadRegistry("registry.json");
-const settings = { channels: [CHANNEL], approvers: [APPROVER, APPROVER2] };
+const settings = { channels: [CHANNEL] };
 
 function setup(o: { triage?: Deps["triage"]; github?: ReturnType<typeof fakeGitHub>; slack?: ReturnType<typeof fakeSlack>; path?: string } = {}) {
   const store = openStore(o.path ?? tempDbPath());
@@ -18,7 +18,7 @@ function setup(o: { triage?: Deps["triage"]; github?: ReturnType<typeof fakeGitH
   const triage = o.triage ?? (async () => output());
   const deps: Deps = { store, slack, triage, github, registry, settings, botUserId: BOT, log, now: () => 1_000 };
   const run = async (body: unknown) => {
-    const job = persist(deps, body);
+    const job = await persistChecked(deps, body); // the receiver's real entry point, so approvals go through the human check
     await job?.();
     return job;
   };
@@ -146,20 +146,20 @@ describe("triage and proposal", () => {
   });
 
   it.each([
-    ["ignore", "ignored", { decision: "ignore", kind: null, project: null }],
-    ["needs_info", "needs_info", { decision: "needs_info", kind: null, project: null }],
-  ])("%s posts nothing and parks the item as %s", async (_d, state, o) => {
+    ["ignore", "ignored", 0, { decision: "ignore", kind: null, project: null }],
+    ["needs_info", "needs_info", 1, { decision: "needs_info", kind: null, project: null }], // the one clarification question (test/slack/clarify.test.ts)
+  ])("%s parks the item as %s with %i post(s) and never creates an issue", async (_d, state, posts, o) => {
     const s = setup({ triage: async () => output(o) });
     await s.run(msgBody());
     expect(s.store.getByMessage(CHANNEL, "1700000000.000100")?.state).toBe(state);
-    expect(s.slack.posts).toHaveLength(0);
+    expect(s.slack.posts).toHaveLength(posts);
     expect(s.github.calls).toHaveLength(0);
   });
 });
 
 describe("approval", () => {
   it.each([
-    ["an unauthorised user", { user: AUTHOR }, "unauthorised"],
+    ["the bot's own reaction", { user: BOT }, "own_reaction"],
     ["the wrong emoji", { reaction: "+1" }, "wrong_emoji"],
     ["a reaction in another channel", { channel: "C0000099Z" }, "channel_not_allowed"],
   ])("%s changes nothing and posts nothing", async (_n, o, reason) => {
@@ -185,7 +185,7 @@ describe("approval", () => {
   it("an approved reaction is persisted as `approved` before the issue job starts, then files exactly one issue", async () => {
     const s = setup();
     const { id, proposalTs, ts } = await proposed(s);
-    const job = persist(s.deps, reactionBody({ ts: proposalTs }));
+    const job = await persistChecked(s.deps, reactionBody({ ts: proposalTs }));
     expect(s.store.getItem(id)).toMatchObject({ state: "approved", approved_by: APPROVER });
     expect(s.github.calls).toHaveLength(0); // nothing is filed until the job runs, after the ack
     await job!();
@@ -203,9 +203,9 @@ describe("approval", () => {
     const s = setup();
     const { proposalTs } = await proposed(s);
     const first = reactionBody({ ts: proposalTs, eventId: "EvOnce" });
-    const job = persist(s.deps, first);
-    expect(persist(s.deps, first)).toBeUndefined(); // redelivery
-    expect(persist(s.deps, reactionBody({ ts: proposalTs }))).toBeUndefined(); // same user clicks again
+    const job = await persistChecked(s.deps, first);
+    expect(await persistChecked(s.deps, first)).toBeUndefined(); // redelivery
+    expect(await persistChecked(s.deps, reactionBody({ ts: proposalTs }))).toBeUndefined(); // same user clicks again
     await job!();
     expect(s.github.calls).toHaveLength(1);
   });
@@ -216,7 +216,7 @@ describe("approval", () => {
     const a = setup({ path, github });
     const b = setup({ path, github });
     const { id, proposalTs } = await proposed(a);
-    const jobs = [persist(a.deps, reactionBody({ ts: proposalTs, user: APPROVER })), persist(b.deps, reactionBody({ ts: proposalTs, user: APPROVER2 }))];
+    const jobs = await Promise.all([persistChecked(a.deps, reactionBody({ ts: proposalTs, user: APPROVER })), persistChecked(b.deps, reactionBody({ ts: proposalTs, user: APPROVER2 }))]);
     expect(jobs.filter(Boolean)).toHaveLength(1);
     await Promise.all(jobs.map((j) => j?.()));
     expect(github.calls).toHaveLength(1);
@@ -230,9 +230,25 @@ describe("approval", () => {
     const github = fakeGitHub(undefined, 25);
     const s = setup({ github });
     const { proposalTs } = await proposed(s);
-    const job = persist(s.deps, reactionBody({ ts: proposalTs }))!;
+    const job = (await persistChecked(s.deps, reactionBody({ ts: proposalTs })))!;
     await Promise.all([job(), job()]); // the same job twice stands in for a resuming sweeper
     expect(github.calls).toHaveLength(1);
+  });
+
+  it("records the token's login and the attempt count before it calls GitHub", async () => {
+    const s = setup();
+    const { id, proposalTs } = await proposed(s);
+    await s.run(reactionBody({ ts: proposalTs }));
+    expect(s.store.getItem(id)).toMatchObject({ creator_login: "bot-login", create_attempts: 1 });
+  });
+
+  it("if the login lookup fails, nothing is created and the item stays approved", async () => {
+    const s = setup();
+    s.github.login = async () => { throw new Error("github down"); };
+    const { id, proposalTs } = await proposed(s);
+    await s.run(reactionBody({ ts: proposalTs }));
+    expect(s.store.getItem(id)?.state).toBe("approved");
+    expect(s.github.calls).toHaveLength(0);
   });
 
   it("created but the reply fails: the item stays issue_created, with one call", async () => {
@@ -247,16 +263,16 @@ describe("approval", () => {
   it.each([
     ["failed", { kind: "failed", status: 422 }, "failed"],
     ["rate_limited", { kind: "rate_limited", retryAfterSec: 30 }, "needs_human"],
-    ["ambiguous", { kind: "ambiguous" }, "needs_human"],
-  ] as const)("a %s outcome parks the item as %s after exactly one call and is never retried", async (_n, outcome, state) => {
+    ["ambiguous", { kind: "ambiguous" }, "issue_creating"], // stays put: only reconciliation may decide (test/recovery)
+  ] as const)("a %s outcome leaves the item as %s after exactly one call and is never retried", async (_n, outcome, state) => {
     const s = setup({ github: fakeGitHub(outcome) });
     const { id, proposalTs } = await proposed(s);
-    const job = persist(s.deps, reactionBody({ ts: proposalTs }))!;
+    const job = (await persistChecked(s.deps, reactionBody({ ts: proposalTs })))!;
     await job();
     await job(); // running the job again must not create a second time
     expect(s.store.getItem(id)?.state).toBe(state);
     expect(s.github.calls).toHaveLength(1);
-    expect(s.slack.posts.at(-1)!.text).not.toContain("issues/");
+    expect(s.slack.posts.every((p) => !p.text.includes("issues/"))).toBe(true);
     if (outcome.kind === "rate_limited") expect(s.slack.posts.at(-1)!.text).toMatch(/rate limit/i); // definite not-created, worded as such
   });
 });

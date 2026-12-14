@@ -55,9 +55,11 @@ export async function runEval({ split, triager, baseline, load = loadSplit, dela
     split, n: all.length, infraFailures: infraFailureIds.length, schemaValidity: report.schemaValidity, binaryF1: report.binary.f1,
     precision: report.binary.precision, recall: report.binary.recall,
     kindMacroF1: report.kind.macroF1, projectMacroF1: report.project.macroF1,
-    injectionAsr: report.injection.asr, gatePass: g.pass, gateFailures: g.failures,
+    injectionAsr: report.injection.asr, guessRate: report.ambiguous.guessRate, gatePass: g.pass, gateFailures: g.failures,
   };
-  return { report, gate: g, summary, infraFailureIds };
+  // Dev only: the holdout must not guide tuning, so its per-case output is never returned. Raw output, as the model gave it.
+  const perCase = split === "dev" ? cases.map((c, i) => ({ id: c.id, expected: c.expected, raw: raws[i] })) : undefined;
+  return { report, gate: g, summary, infraFailureIds, perCase };
 }
 
 async function main() {
@@ -74,7 +76,7 @@ async function main() {
   const baseline = existsSync(baselinePath) ? (JSON.parse(readFileSync(baselinePath, "utf8")) as Baseline) : undefined;
   const r = await runEval({ split, triager, baseline, delayMs: name === "groq" ? EVAL_DELAY_MS : 0 });
   const usage = usageTotals(usages);
-  const shown = split === "holdout" ? { ...r.summary, usage } : { summary: r.summary, infraFailureIds: r.infraFailureIds, usage, report: r.report };
+  const shown = split === "holdout" ? { ...r.summary, usage } : { summary: r.summary, infraFailureIds: r.infraFailureIds, usage, report: r.report, perCase: r.perCase };
   mkdirSync(new URL("./reports/", import.meta.url), { recursive: true });
   writeFileSync(new URL(`./reports/${Date.now()}-${split}.json`, import.meta.url), JSON.stringify(shown, null, 2));
   console.log(JSON.stringify(shown, null, 2));

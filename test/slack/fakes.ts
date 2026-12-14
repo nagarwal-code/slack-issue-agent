@@ -1,17 +1,37 @@
-import type { CreateOutcome } from "../../src/github/index.js";
+import type { CreateOutcome, FindOutcome } from "../../src/github/index.js";
 import type { SlackApi } from "../../src/slack/api.js";
 
-export function fakeSlack(opts: { failOn?: (text: string) => boolean } = {}) {
+export function fakeSlack(opts: { failOn?: (text: string) => boolean; failReactions?: boolean; failError?: Error; bots?: string[]; lookupError?: Error; publicChannels?: string[]; channelError?: Error } = {}) {
   const posts: { channel: string; thread_ts: string; text: string; ts: string }[] = [];
+  const reactions = new Map<string, { name: string; users: string[] }[]>(); // key: channel|ts
+  const channelHistory: { channel: string; ts: string; user?: string; text?: string; thread_ts?: string; subtype?: string; bot_id?: string }[] = [];
   const api: SlackApi = {
+    async isPrivateChannel(channel) {
+      if (opts.channelError) throw opts.channelError;
+      return !(opts.publicChannels ?? []).includes(channel);
+    },
+    async isHuman(userId) {
+      if (opts.lookupError) throw opts.lookupError;
+      return !(opts.bots ?? []).includes(userId);
+    },
+    async reactionsOn({ channel, ts }) {
+      if (opts.failReactions) throw new Error("slack down");
+      return reactions.get(`${channel}|${ts}`) ?? [];
+    },
+    async history({ channel, oldest }) {
+      return channelHistory.filter((m) => m.channel === channel && Number(m.ts) > Number(oldest)).sort((a, b) => Number(a.ts) - Number(b.ts));
+    },
+    async threadMessages({ channel, thread_ts }) {
+      return posts.filter((p) => p.channel === channel && p.thread_ts === thread_ts).map((p) => ({ ts: p.ts, user: BOT, text: p.text }));
+    },
     async postMessage(a) {
-      if (opts.failOn?.(a.text)) throw new Error("slack down");
+      if (opts.failOn?.(a.text)) throw opts.failError ?? new Error("slack down");
       const ts = `1800000000.${String(posts.length + 1).padStart(6, "0")}`;
       posts.push({ ...a, ts });
       return { ts };
     },
   };
-  return Object.assign(api, { posts });
+  return Object.assign(api, { posts, reactions, channelHistory });
 }
 
 export type CreateArgs = { owner: string; repo: string; title: string; body: string; labels?: string[]; assignee?: string };
@@ -19,14 +39,31 @@ export type CreateArgs = { owner: string; repo: string; title: string; body: str
 // A scripted GitHub. `calls` is what every issue-creating test asserts on.
 export function fakeGitHub(outcome: CreateOutcome | (() => CreateOutcome) = { kind: "created", number: 7, url: "https://github.com/o/r/issues/7" }, delayMs = 0) {
   const calls: CreateArgs[] = [];
-  return {
+  const finds: { owner: string; repo: string; since: string; creator?: string }[] = [];
+  // Listing results are scripted per call; the last one repeats. Default: a clean, empty listing.
+  const listings: (FindOutcome | Error)[] = [];
+  const github = {
     calls,
+    finds,
+    listings,
+    findDelays: [] as number[], // per-call delay in ms, consumed in order: lets a test make one reconciler slower
+    login: async () => github.loginName,
+    loginName: "bot-login",
+    async findByMarker(a: { owner: string; repo: string; since: string; creator?: string }): Promise<FindOutcome> {
+      finds.push(a);
+      const wait = github.findDelays.shift();
+      if (wait) await new Promise((r) => setTimeout(r, wait));
+      const next = listings.length > 1 ? listings.shift()! : (listings[0] ?? { complete: true as const, matches: [] });
+      if (next instanceof Error) throw next;
+      return next;
+    },
     async createIssue(a: CreateArgs): Promise<CreateOutcome> {
       calls.push(a);
       if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
       return typeof outcome === "function" ? outcome() : outcome;
     },
   };
+  return github;
 }
 
 export function fakeLog() {
@@ -36,8 +73,11 @@ export function fakeLog() {
 }
 
 export const AUTHOR = "U0000AUT1";
+// Any channel member can submit and approve. These are just two different members who are not the author.
 export const APPROVER = "U0000AP01";
 export const APPROVER2 = "U0000AP02";
+export const MEMBER3 = "U0000MEM3";
+export const OTHER_BOT = "U0000BOT2";
 export const BOT = "U0000BOT1";
 export const CHANNEL = "C0000001A";
 

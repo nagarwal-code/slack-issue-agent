@@ -20,7 +20,7 @@ secret() { # secret VAR "prompt" prefix
 say "1. Create the app: https://api.slack.com/apps -> Create New App -> From a manifest, paste slack-app-manifest.yaml."
 say "2. Basic Information -> App-Level Tokens -> Generate Token with the scope connections:write. That is the xapp- token."
 say "3. Install App -> Install to Workspace. OAuth & Permissions -> Bot User OAuth Token is the xoxb- token."
-say "4. In your test channel run /invite @Issue Agent."
+say "4. In your PRIVATE test channel run /invite @<the bot's username>. The display name is slack-test-agent, but the username Slack assigns can differ (npm run check:slack prints it). If you change scopes later, reinstall the app and paste the new xoxb- token."
 read -r -p "Press Enter when done..." _
 
 secret BOT "Paste the xoxb- bot token (hidden)" "xoxb-"
@@ -41,11 +41,9 @@ unset BOT APP
 
 say "5. Channel ID: in Slack, right-click the channel -> View channel details -> the ID is at the bottom (starts with C)."
 read -r -p "Channel ID: " CH
-say "6. Your member ID: your profile -> ... -> Copy member ID (starts with U). Add more approvers by editing config.json."
-read -r -p "Approver member ID: " US
 [[ "$CH" =~ ^[CG][A-Z0-9]{8,}$ ]] || { echo "Not a channel ID." >&2; exit 1; }
-[[ "$US" =~ ^[UW][A-Z0-9]{8,}$ ]] || { echo "Not a member ID." >&2; exit 1; }
+say "Any human in that channel can post an issue and approve it with a checkmark: there is no user list to fill in."
 [ -f config.json ] && cp config.json config.json.bak && echo "Existing config.json saved as config.json.bak"
-printf '{\n  "channels": ["%s"],\n  "approvers": ["%s"]\n}\n' "$CH" "$US" > config.json
+printf '{\n  "channels": ["%s"]\n}\n' "$CH" > config.json
 
 say "Done. .env and config.json are gitignored. Still to set in .env: GITHUB_TOKEN (and GROQ_API_KEY unless it is exported). Then: npm run start"

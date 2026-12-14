@@ -4,20 +4,23 @@
 Bugs and tasks posted in Slack get missed. Build an agent that reads a test channel, triages messages with an LLM (Groq), and files GitHub issues. It's a learning project, so evals come first. The repo is empty, with no commits and no remote.
 
 ## Decisions
-- Dry-run first: the agent posts a proposed issue in-thread, and an authorised ✅ creates it. Auto-create is a later flag.
+- Dry-run first: the agent posts a proposed issue in-thread, and a ✅ from a human channel member creates it. Auto-create is a later flag.
 - Three test repos under `saksham-ancilar` (`shopsy-mobile`, `shopsy-web`, `shopsy-backend`), registry keys `mobile`, `web`, `backend`. A wizard walks through the Slack app setup.
 - Evals first, then observability, then hooks and a custom MCP. No new tool installs.
 - Stack: Bolt (Socket Mode), Octokit, Groq `groq-sdk` (`openai/gpt-oss-20b`, one structured call for triage and draft; a smaller pre-filter only if evals justify it, see section 9), SQLite, Zod, Pino, Vitest.
-- Pipeline: receive → dedupe → triage → draft → propose in-thread → authorised ✅ → create issue + assign → reply with URL.
+- Pipeline: receive → dedupe → triage → draft → propose in-thread → member ✅ → create issue + assign → reply with URL.
 - The registry is a Zod-validated file mapping project key to repo, owner and assignee. The model returns only a registry key. The assignee comes from the registry and never from the model.
 - The agent ignores its own messages and other bots' messages.
 
-## 1. Approver allowlist
-- `approvers` is a list of Slack user IDs in the validated config. The agent fails at startup if it's empty.
+## 1. Channel allowlist and who may submit and approve
+- There is no user allowlist. Any human member of an allowlisted channel can post a message that gets triaged, and any human member can approve a proposal with ✅, including the original author. The config has `channels` only; a leftover `approvers` key is rejected at startup so nobody believes a restriction still exists. (Changed from the earlier per-user `approvers` list.)
+- Bots never submit or approve. Messages with a `bot_id`, a subtype, or our own user id are dropped. A reaction event carries no bot flag, so a ✅ from anyone but our own bot is checked with `users.info` (scope `users:read`) before it is persisted and acked. The lookup runs before the ack, so it has its own client: a 1.5 s timeout (half of Slack's 3 s ack deadline), no retries, and a rate-limited call is rejected instead of waited out, plus a 10 minute cache of answers. A failed lookup is not acked, so Slack redelivers, and the proposal is queued so the sweeper re-reads its reactions and applies a member's ✅ even if the redeliveries run out; the same queue covers startup recovery. A permanent failure (missing scope) drops the reaction, so it fails closed. Only a ✅ that could approve an open proposal costs a lookup.
+- The channel allowlist stays mandatory and is the only gate. In a private channel only members can react, so a reactor is a member. Private channels only is enforced, not just documented: at startup the agent asks Slack (`conversations.info`, scope `groups:read`, through the bounded lookup client) whether each configured channel is private, and refuses to start if one is public, if the scope is missing, if the bot is not in it, or if the answer cannot be had. It is checked once at startup, so a channel made public later is noticed at the next restart (until then no new messages arrive, because the manifest has no public-channel message events, but a ✅ on an existing proposal there still would). A private channel shared with another workspace (Slack Connect) still reports private, and its external members count as members: that is accepted for now and is a policy decision, not a gap in the check.
+- **Issue creation is capped at 5 per approving member per hour.** Only actual creation is limited, not submission or triage. The count and the `approved → issue_creating` write happen in the same transaction (`store.transition`'s `quota`), so concurrent approvals cannot both take the last slot. A slot is held from the first create attempt by every item of that approver that is in flight, created, replied, or parked after starting (an ambiguous create may exist); a definite GitHub refusal frees it. The window slides: a slot frees exactly one hour after the attempt. A refused item stays `approved`, the thread is told once, and the sweeper's outage backoff retries it, so it files itself when the hour allows. It never counts toward the failure limit, but the 24 hour give-up (counted from when the message arrived, not from the approval) still applies, so a very large backlog or a late approval can park with the generic "needs a human" note. Known limit: an operator `confirm_absent` records the operator as approver and keeps the original `first_create_at`, so that one deliberate re-file is not counted against the original member. The limit is per approving user, so one member cannot file more than 5 an hour, whoever wrote the messages.
+- The original author and the approving user are stored separately (`items.author`, `items.approved_by`).
 - `channels` is a validated allowlist of Slack channel IDs. Startup fails if it's empty or invalid. A message from any other channel is dropped before any write, with reason `channel_not_allowed` and no text logged. Catch-up reads only these channels. Test lands in step 6.
-- A reaction counts only if the emoji is `white_check_mark`, it sits on a bot proposal message that has a row in `proposals`, and the reacting user is in the allowlist.
-- Anything else is logged with a reason (`unauthorised`, `unknown_target`, `wrong_emoji`) and changes no state. Nothing public is posted for an unauthorised ✅.
-- The original author is not an approver unless listed.
+- A reaction counts only if the emoji is `white_check_mark`, it sits on a bot proposal message that has a row in `proposals`, and the reacting user is a human (not a bot, not our own bot).
+- Anything else is logged with a reason (`own_reaction`, `not_a_human`, `human_check_failed`, `unknown_target`, `wrong_emoji`) and changes no state. Nothing public is posted for a rejected ✅.
 
 ## 2. Slack Socket Mode deduplication
 What Slack actually sends, and how the design uses it:
@@ -92,7 +95,7 @@ Every transition is one compare-and-swap (CAS): `UPDATE items SET state=:to WHER
 - If someone deletes the issue or edits out the marker between the ambiguous attempt and reconciliation, reconciliation may miss it. The result could be a duplicate or a stuck item. The rate is low enough for a learning project and the two-reconciliation rule narrows it.
 
 ## 5. Concurrent approvals
-- Two authorised ✅ reactions arrive as two events with different `event_id`s, so event dedupe doesn't stop the second.
+- Two ✅ reactions from members arrive as two events with different `event_id`s, so event dedupe doesn't stop the second.
 - Each handler runs a transaction: store the event, then `UPDATE items SET state='approved', approved_by=:user WHERE id=:id AND state='proposed'`. Exactly one reaction changes a row. The other sees 0 rows and exits.
 - The winner then does a second CAS, `approved → issue_creating`. **Only a caller whose CAS changed one row may call GitHub.** The sweeper resuming an `approved` item uses the same CAS, so a sweeper and a handler racing also produce one caller.
 - This relies on SQLite's atomic single-row update, so it holds across connections and processes and not just inside one Node event loop.
@@ -111,9 +114,9 @@ Every transition is one compare-and-swap (CAS): `UPDATE items SET state=:to WHER
 ## 8. Trust boundary for Slack text
 - Slack text is data and never instructions. The system prompt is a static repo file with no per-request interpolation. Registry keys and their short descriptions are trusted config, rendered once at startup.
 - The message (and thread text for a `needs_info` re-triage) goes only in the user turn, JSON-encoded as a string field in a fixed template, with a length cap. Truncation is logged.
-- The model never sees approvers, assignees, tokens, user IDs or other channels' text.
+- The model never sees assignees, tokens, user IDs or other channels' text.
 - Output is a JSON-schema structured output (Groq `response_format` `json_schema` with `strict: true`, on `openai/gpt-oss-20b`; no tools) validated by Zod. The registry key is an enum built from the registry file, kind is an enum, and labels come from a fixed set. A validation failure is not treated as unclear: see section 9 (`triage_failed`).
-- The model never chooses the repo, assignee, approvers or labels outside the allowed set.
+- The model never chooses the repo, assignee or labels outside the allowed set, and has no say in who may approve.
 - `@channel`, `@here` and user mentions are neutralised in issue bodies and Slack replies.
 
 ## 9. Decisions from the architecture review (rev 4)
@@ -135,14 +138,14 @@ Supersedes earlier wording where they differ.
 ### Issue body
 - Code builds the body: a model-written summary, then the original Slack text in a quoted block. `@` mentions and `#N` / `owner/repo#N` refs are neutralised, any `slack-ref` marker in model or Slack text is stripped, and the real marker is appended last by code.
 - The proposal shows the original Slack text first, then the model output labelled "AI summary". Title and summary are length-capped, and the quoted original is always in the issue.
-- The approver sees this exact final text in the proposal. The issue is created from the stored approved text and never from a fresh model call.
+- The approving member sees this exact final text in the proposal. The issue is created from the stored approved text and never from a fresh model call.
 
 ### Thread replies
 Decided by the state of the thread's root item:
 - Under `proposed`, `approved`, `issue_creating`, `issue_created`, `replied`, `ignored` or `needs_human`, the reply is dropped with logged reason `reply_in_known_thread`. Nothing is posted.
 - Under `needs_info`, a reply from the original author re-runs triage once with the root message plus that reply. A reply from anyone else is dropped.
 
-A dropped reply increments a `reply_in_known_thread` counter, including replies in `ignored` threads. Thread notes and approver-gated comments are deferred; revisit with eval and observed data.
+A dropped reply increments a `reply_in_known_thread` counter, including replies in `ignored` threads. Thread notes and gated comments are deferred; revisit with eval and observed data.
 
 ### Source changes
 - `message_changed` is ignored and logged `source_changed`. The stored text is frozen, and the approval covers exactly the text shown.
@@ -181,14 +184,14 @@ A dropped reply increments a `reply_in_known_thread` counter, including replies 
 4. Registry plus the Octokit client against the throwaway repos. Uses `@octokit/rest` (no retry plugin), because the `octokit` meta package bundles auto-retry that would re-POST a create on a 5xx. Live check via `npm run github:smoke`, run by hand only.
 5. SQLite schema, the state machine, idempotency (section 2) and exact duplicates.
 6. Bolt wiring, the dry-run proposal, the allowlisted ✅ and the concurrent-approval CAS. Verify Bolt's ack behaviour here. **Verified (Bolt 5.2.0):** `App.processEvent` acks every Events API envelope before any listener or middleware runs, so persist-before-ack cannot be done in a Bolt listener. `src/slack/receiver.ts` wraps `SocketModeClient`: persist, then ack, then the job. Bolt's `App` is used only for its Web API client and lifecycle.
-7. Failure handling: crash recovery, reconciliation, `needs_human` with the operator command, and the startup catch-up.
+7. **Built (branch feature/recovery-reconciliation):** `src/recovery/{reconcile,sweep,catchup,loop}.ts`, `src/cli/items.ts`, `src/lifecycle/lock.ts`. Plan notes: ambiguous creates stay `issue_creating` and are reconciled after a 2 minute settle, with two clean listings 2 minutes apart before one more create; the listing uses the repo, creator login and start time recorded at the FIRST attempt; proposals end with a `Ref:` line so recovery can find them. Original item follows. Failure handling: crash recovery, reconciliation, `needs_human` with the operator command, and the startup catch-up.
 8. Observability: a per-message trace ID, and token and cost logging.
 9. Later: fuzzy duplicates, hooks, a registry MCP server and plugin, and permission-mode experiments.
 
 ## Tests (Vitest, with Slack, GitHub and the LLM faked)
 Every test asserts the number of `createIssue` calls.
 - **Concurrent approvals:**
-  - **Two authorised users approve at the same moment** (both handlers started with `Promise.all` against the same SQLite file, with the fake GitHub delaying its response). Assert **exactly one `createIssue` call**, one `approved_by`, and a final state of `replied` with one reply.
+  - **Two members approve at the same moment** (both handlers started with `Promise.all` against the same SQLite file, with the fake GitHub delaying its response). Assert **exactly one `createIssue` call**, one `approved_by`, and a final state of `replied` with one reply.
   - Same test using two separate DB connections, to show the guarantee comes from SQLite and not from the event loop.
   - An approval racing the sweeper, with exactly one `createIssue` call.
 - **Rev 4 behaviours:**
@@ -199,7 +202,7 @@ Every test asserts the number of `createIssue` calls.
   - `resolve` CLI actions each run in a CAS with an audit row. `--confirm-absent` is refused when an issue number is stored.
   - The code-built body neutralises mentions and `#N` refs, strips fake markers, and appends the real marker last.
 - **Repeated reactions:** the same ✅ delivered twice, and ✅ added, removed and added again.
-- **Unauthorised approvals:** a non-allowlisted user's ✅ changes nothing. So do a wrong emoji, a ✅ on a non-proposal message, and a ✅ on the original message and not the proposal.
+- **Rejected approvals:** a bot's ✅ (ours or another app's), including a failed or missing human check, changes nothing. So does a ✅ outside an allowlisted channel, a wrong emoji, a ✅ on a non-proposal message, and a ✅ on the original message and not the proposal.
 - **Retries and Socket Mode:** the same `event_id` twice, a redelivered envelope with a new `envelope_id` and a higher `retry_attempt`, the same message under a new `event_id`, and a redelivery during processing.
 - **Ambiguous GitHub outcomes:**
   - The fake GitHub creates the issue and then drops the response: reconciliation adopts it, and `createIssue` is called once.
@@ -214,9 +217,8 @@ Every test asserts the number of `createIssue` calls.
 ## Verification
 - `vitest` passes, including the fault-injection tests.
 - The eval runner reports the section 6 metrics and the gate passes.
-- An end-to-end manual test against the three Shopsy test repos: propose, an unauthorised ✅ is ignored, two authorised ✅ at once create one issue, and killing the process mid-flow and restarting still ends with one issue and one reply.
+- An end-to-end manual test against the three Shopsy test repos: propose, a bot's ✅ is ignored, two members' ✅ at once create one issue, and killing the process mid-flow and restarting still ends with one issue and one reply.
 
 ## Open items
-- Commenting on the existing issue for replies in a ticketed thread: later, approver-gated (v1 drops them, section 9).
+- Commenting on the existing issue for replies in a ticketed thread: later, gated by an approval (v1 drops them, section 9).
 - A GitHub App instead of a PAT, deferred until the agent touches more than the scratch repos.
-- You'll supply the approver Slack user IDs at step 6.

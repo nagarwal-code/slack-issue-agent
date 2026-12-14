@@ -32,10 +32,41 @@ CREATE TABLE IF NOT EXISTS items (
   last_error          TEXT,
   next_attempt_at     INTEGER,
   lease_until         INTEGER,
+  create_attempts     INTEGER NOT NULL DEFAULT 0,
+  reconcile_clean     INTEGER NOT NULL DEFAULT 0,
+  last_reconcile_at   INTEGER,
+  creator_login       TEXT,
+  first_create_at     INTEGER,
+  target_repo         TEXT,
+  outages             INTEGER NOT NULL DEFAULT 0,
   created_at          INTEGER NOT NULL,
   updated_at          INTEGER NOT NULL,
   UNIQUE (channel_id, message_ts)
 );
+-- One row per operator action on a parked item: who, what, why, when.
+CREATE TABLE IF NOT EXISTS audit (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  item_id    INTEGER NOT NULL,
+  actor      TEXT NOT NULL,
+  action     TEXT NOT NULL,
+  reason     TEXT NOT NULL,
+  from_state TEXT NOT NULL,
+  to_state   TEXT NOT NULL,
+  at         INTEGER NOT NULL
+);
 -- A reaction counts only on a bot proposal, found through this index.
 CREATE UNIQUE INDEX IF NOT EXISTS items_proposal ON items (channel_id, proposal_ts) WHERE proposal_ts IS NOT NULL;
 `;
+
+// Columns added after the first release. `CREATE TABLE IF NOT EXISTS` leaves an older file as it was, so open() adds these.
+export const LATER_COLUMNS: [string, string][] = [
+  ["create_attempts", "INTEGER NOT NULL DEFAULT 0"],
+  ["reconcile_clean", "INTEGER NOT NULL DEFAULT 0"],
+  ["last_reconcile_at", "INTEGER"],
+  ["creator_login", "TEXT"],
+  ["first_create_at", "INTEGER"],
+  ["target_repo", "TEXT"],
+  ["outages", "INTEGER NOT NULL DEFAULT 0"],
+  ["clarify_ts", "TEXT"], // ts of the bot's one clarification question for a needs_info item
+  ["followup_text", "TEXT"], // the original author's one reply that re-runs triage
+];

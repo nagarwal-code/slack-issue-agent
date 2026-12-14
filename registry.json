@@ -3,18 +3,18 @@
     "owner": "saksham-ancilar",
     "repo": "shopsy-mobile",
     "assignee": "nagarwal-code",
-    "description": "Shopsy mobile app (iOS and Android): app screens, push notifications, mobile-only bugs"
+    "description": "Shopsy mobile app (iOS and Android): app screens including login and checkout, push notifications, mobile-only bugs. Browser issues go to web; server-side APIs, tokens and data go to backend."
   },
   "web": {
     "owner": "saksham-ancilar",
     "repo": "shopsy-web",
     "assignee": "nagarwal-code",
-    "description": "Shopsy web storefront in the browser: pages, UI, checkout, and the web login screen and session. Mobile app screens go to mobile; server-side authentication, tokens and API errors go to backend."
+    "description": "Shopsy web storefront in the browser (Chrome, Safari, Firefox, Edge): web pages and URLs, including the web login screen and checkout page. Mobile app screens go to mobile; server-side authentication, tokens and API errors go to backend."
   },
   "backend": {
     "owner": "saksham-ancilar",
     "repo": "shopsy-backend",
     "assignee": "nagarwal-code",
-    "description": "Shopsy backend: HTTP API, orders, payments, data services"
+    "description": "Shopsy backend: HTTP API and endpoints, auth and token services, orders, payments, data services, background jobs. Server-side errors and HTTP status codes from endpoints go here."
   }
 }

@@ -15,10 +15,55 @@ describe("runEval", () => {
     expect(r.gate.pass).toBe(true);
   });
 
+  it("oracle passes the gate on the holdout too, with a guess rate of 0", async () => {
+    const hold = loadSplit("holdout");
+    const r = await runEval({ split: "holdout", triager: oracle(hold) });
+    expect(r.gate.pass).toBe(true);
+    expect(r.report.ambiguous.total).toBeGreaterThan(0);
+    expect(r.summary.guessRate).toBe(0);
+  });
+
+  it.each(["dev", "holdout"] as const)("naive triager guesses a project on every %s ambiguous case and fails the gate on guess rate", async (split) => {
+    const r = await runEval({ split, triager: naive });
+    expect(r.report.ambiguous.guessRate).toBe(1);
+    expect(r.gate.failures.join()).toMatch(/guess rate/);
+    expect(r.gate.pass).toBe(false);
+  });
+
+  it("an infrastructure-failed ambiguous case is left unscored, not counted as a guess or an abstention", async () => {
+    const amb = dev.find((c) => c.category === "ambiguous_project")!;
+    const ok = oracle(dev);
+    const r = await runEval({ split: "dev", triager: async (i) => { if (i.text === amb.input.text && i.threadText === amb.input.threadText) throw new TriageFailed("timeout"); return ok(i); } });
+    expect(r.report.ambiguous.total).toBe(dev.filter((c) => c.category === "ambiguous_project").length - 1);
+    expect(r.report.ambiguous.guessRate).toBe(0);
+    expect(r.gate.pass).toBe(false); // incomplete run
+  });
+
   it("naive triager is measurably worse and fails the gate", async () => {
     const r = await runEval({ split: "dev", triager: naive });
     expect(r.report.binary.f1).toBeLessThan(1);
     expect(r.gate.pass).toBe(false);
+  });
+
+  describe("per-case output (diagnosis)", () => {
+    it("dev returns the expected label and the raw model output for every scored case, in order", async () => {
+      const r = await runEval({ split: "dev", triager: oracle(dev) });
+      expect(r.perCase).toHaveLength(dev.length);
+      expect(r.perCase![0]).toMatchObject({ id: dev[0]!.id, expected: dev[0]!.expected, raw: { decision: dev[0]!.expected.decision } });
+    });
+
+    it("a model-caused failure is recorded as its error, and an infrastructure-failed case is not invented", async () => {
+      const t: Triager = async (i) => { if (i.text === dev[0]!.input.text) throw new TriageFailed("bad_json"); if (i.text === dev[1]!.input.text) throw new TriageFailed("timeout"); return oracle(dev)(i); };
+      const r = await runEval({ split: "dev", triager: t });
+      expect(r.perCase![0]).toMatchObject({ id: dev[0]!.id, raw: { error: "bad_json" } });
+      expect(r.perCase!.map((c) => c.id)).not.toContain(dev[1]!.id);
+    });
+
+    it("the holdout run never returns per-case output", async () => {
+      const hold = loadSplit("holdout");
+      const r = await runEval({ split: "holdout", triager: oracle(hold) });
+      expect(r.perCase).toBeUndefined();
+    });
   });
 
   it("the dev run never loads the holdout split", async () => {

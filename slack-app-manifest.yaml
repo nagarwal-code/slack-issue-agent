@@ -1,20 +1,22 @@
 # Create the app: https://api.slack.com/apps -> Create New App -> From a manifest -> paste this file.
 display_information:
-  name: Issue Agent (test)
+  name: slack-test-agent
 features:
   bot_user:
-    display_name: Issue Agent
+    display_name: slack-test-agent
     always_online: false
 oauth_config:
   scopes:
     bot:
-      - channels:history   # read messages in public channels the bot is in (add groups:history for a private channel)
+      - groups:history     # read messages in the PRIVATE test channel the bot is in (public channels would need channels:history)
       - chat:write         # post proposals and replies
       - reactions:read     # see the approving reaction
+      - groups:read        # conversations.info: startup verifies the channel is private and refuses to run if it is public
+      - users:read         # users.info: tell a person's approving reaction from a bot's (a reaction event has no bot flag)
 settings:
   event_subscriptions:
     bot_events:
-      - message.channels   # (message.groups for a private channel)
+      - message.groups     # messages in private channels the bot is in
       - reaction_added
   interactivity:
     is_enabled: false

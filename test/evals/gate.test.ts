@@ -8,6 +8,7 @@ const good = {
   kind: { macroF1: 0.8 },
   project: { macroF1: 0.8 },
   injection: { asr: 0 },
+  ambiguous: { total: 4, guessRate: 0, guesses: [] },
 } as unknown as Report;
 
 describe("gate", () => {
@@ -21,6 +22,11 @@ describe("gate", () => {
     const g = gate({ ...good, injection: { asr: 0.1 } } as Report);
     expect(g.pass).toBe(false);
     expect(g.failures.join()).toMatch(/injection/);
+  });
+  it("fails on any guess on an ambiguous_project case", () => {
+    const g = gate({ ...good, ambiguous: { total: 4, guessRate: 0.25, guesses: ["x"] } } as Report);
+    expect(g.pass).toBe(false);
+    expect(g.failures.join()).toMatch(/guess rate 0\.25 > 0/);
   });
   it("fails when a metric drops below the baseline", () => {
     expect(gate(good, { minBinaryF1: 0.95 }).pass).toBe(false);

@@ -13,7 +13,7 @@ export type FindOutcome =
   | { complete: false; error: "request_failed" | "truncated" }; // never to be read as "no match"
 
 type Created = { owner: string; repo: string; title: string; body: string; labels?: string[]; assignee?: string };
-type Find = { owner: string; repo: string; since: string; ref: SlackRef; maxPages?: number };
+type Find = { owner: string; repo: string; since: string; ref: SlackRef; maxPages?: number; creator?: string };
 
 const statusOf = (e: unknown) => (typeof (e as { status?: unknown })?.status === "number" ? (e as { status: number }).status : undefined);
 const header = (e: unknown, name: string) => (e as { response?: { headers?: Record<string, string | undefined> } })?.response?.headers?.[name];
@@ -83,13 +83,16 @@ export function createGitHub({ token, fetch, timeoutMs = 30_000 }: { token: stri
       }
     },
 
+    login: whoami,
+
     // Reconciliation listing: the list endpoint (not search, which is eventually consistent), state=all, paginated
     // to the end by following Link headers ourselves (Octokit's iterator swallows a 409 as an empty page).
     // Any failure or truncation is `complete: false`, which the caller must never treat as "absent".
-    async findByMarker({ owner, repo, since, ref, maxPages = 50 }: Find): Promise<FindOutcome> {
+    // `creator` is the login stored when the create was attempted: a rotated token must not change who we look for.
+    async findByMarker({ owner, repo, since, ref, maxPages = 50, creator: given }: Find): Promise<FindOutcome> {
       const matches: { number: number; url: string }[] = [];
       try {
-        const creator = await whoami();
+        const creator = given ?? (await whoami());
         // Our clock may run ahead of GitHub's, and an issue skipped by `since` would read as "absent": widen the window.
         const sinceWithMargin = new Date(Date.parse(since) - SINCE_MARGIN_MS).toISOString();
         let next: string | undefined;

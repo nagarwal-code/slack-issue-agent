@@ -3,7 +3,7 @@ import type { TriageInput, Triager } from "../../src/triage/types.js";
 
 // Returns each case's labels. Proves the metrics and gate can reach a perfect score.
 export const oracle = (cases: EvalCase[]): Triager => async (input: TriageInput) => {
-  const c = cases.find((x) => x.input.text === input.text);
+  const c = cases.find((x) => x.input.text === input.text && x.input.threadText === input.threadText);
   if (!c) throw new Error("oracle: unknown input");
   return { ...c.expected, title: "t", summary: "s" };
 };

@@ -176,6 +176,20 @@ describe("findByMarker (reconciliation listing, plan section 4)", () => {
     expect(posts(calls)).toBe(0);
   });
 
+  it("uses the stored creator when given (the login recorded before the create), without asking GitHub who we are", async () => {
+    const { gh, calls } = fake([{ status: 200, body: [mine(5)] }]);
+    expect(await gh.findByMarker({ ...find, creator: "old-bot" })).toMatchObject({ complete: true, matches: [{ number: 5 }] });
+    expect(calls.some((c) => new URL(c.url).pathname === "/user")).toBe(false);
+    expect(new URL(calls[0]!.url).searchParams.get("creator")).toBe("old-bot");
+  });
+
+  it("exposes the token's login (looked up once) so the caller can store it before a create", async () => {
+    const { gh, calls } = fake([me]);
+    expect(await gh.login()).toBe("saksham-ancilar");
+    expect(await gh.login()).toBe("saksham-ancilar");
+    expect(calls).toHaveLength(1);
+  });
+
   it("looks the login up once, not on every listing", async () => {
     const { gh, calls } = fake([me, { status: 200, body: [] }, { status: 200, body: [] }]);
     await gh.findByMarker(find);
