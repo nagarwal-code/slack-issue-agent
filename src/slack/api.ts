@@ -13,7 +13,7 @@ export type SlackApi = {
   // Reactions on one message, so an approval made before the proposal's ts was stored can still be applied.
   reactionsOn(a: { channel: string; ts: string }): Promise<{ name: string; users: string[] }[]>;
   // ALL channel messages newer than `oldest` (exclusive), oldest first, for the startup catch-up (a page cap guards runaway reads).
-  history(a: { channel: string; oldest: string }): Promise<{ ts: string; user?: string; text?: string; thread_ts?: string; subtype?: string; bot_id?: string }[]>;
+  history(a: { channel: string; oldest: string }): Promise<{ ts: string; user?: string; text?: string; thread_ts?: string; subtype?: string; bot_id?: string; blocks?: unknown }[]>;
 };
 
 const REF_EVENT = "slack_agent_ref"; // metadata event_type: letters, digits, underscores only
@@ -67,7 +67,7 @@ export const slackApiFrom = (client: App["client"], lookup: App["client"] = clie
       do {
         const res = await client.conversations.history({ channel, oldest, inclusive: false, limit: 200, cursor });
         if (!res.ok) throw new Error("conversations.history failed");
-        for (const m of res.messages ?? []) if (m.ts) out.push({ ts: m.ts, user: m.user, text: m.text, thread_ts: m.thread_ts, subtype: m.subtype, bot_id: m.bot_id });
+        for (const m of res.messages ?? []) if (m.ts) out.push({ ts: m.ts, user: m.user, text: m.text, thread_ts: m.thread_ts, subtype: m.subtype, bot_id: m.bot_id, blocks: m.blocks });
         cursor = res.response_metadata?.next_cursor || undefined;
       } while (cursor && ++pages < 50);
       return out.sort((a, b) => Number(a.ts) - Number(b.ts)); // conversations.history is newest first

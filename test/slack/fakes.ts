@@ -4,7 +4,7 @@ import type { SlackApi } from "../../src/slack/api.js";
 export function fakeSlack(opts: { failOn?: (text: string) => boolean; failReactions?: boolean; failError?: Error; bots?: string[]; lookupError?: Error; publicChannels?: string[]; channelError?: Error } = {}) {
   const posts: { channel: string; thread_ts: string; text: string; ts: string; ref?: string }[] = [];
   const reactions = new Map<string, { name: string; users: string[] }[]>(); // key: channel|ts
-  const channelHistory: { channel: string; ts: string; user?: string; text?: string; thread_ts?: string; subtype?: string; bot_id?: string }[] = [];
+  const channelHistory: { channel: string; ts: string; user?: string; text?: string; thread_ts?: string; subtype?: string; bot_id?: string; blocks?: unknown }[] = [];
   const api: SlackApi = {
     async isPrivateChannel(channel) {
       if (opts.channelError) throw opts.channelError;

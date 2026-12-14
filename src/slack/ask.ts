@@ -22,6 +22,21 @@ export type AskDeps = {
 
 const mentionOf = (botId: string) => new RegExp(`<@${botId}(\\|[^>]*)?>`);
 export const mentionsBot = (text: string, botId: string): boolean => mentionOf(botId).test(text);
+
+// Every user id a message mentions: `user` elements in its rich_text blocks (Slack's structured form, at any nesting depth),
+// plus <@ID> tokens in the text for messages without blocks. Both are Slack-encoded ids, never display names.
+export function mentionedUsers(text: string, blocks: unknown): Set<string> {
+  const ids = new Set([...text.matchAll(/<@([A-Z0-9]+)(\|[^>]*)?>/g)].map((m) => m[1]!));
+  const walk = (n: unknown): void => {
+    if (Array.isArray(n)) return n.forEach(walk);
+    if (!n || typeof n !== "object") return;
+    const o = n as { type?: unknown; user_id?: unknown; elements?: unknown };
+    if (o.type === "user" && typeof o.user_id === "string") ids.add(o.user_id);
+    walk(o.elements);
+  };
+  walk(blocks);
+  return ids;
+}
 const stripMentions = (text: string): string => text.replace(/<@[A-Z0-9]+(\|[^>]*)?>/g, " ").replace(/\s+/g, " ").trim();
 
 export const readsAsQuestion = (text: string): boolean => QUESTION.test(stripMentions(text).toLowerCase());
