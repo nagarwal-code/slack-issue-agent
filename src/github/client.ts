@@ -55,6 +55,22 @@ export function createGitHub({ token, fetch, timeoutMs = 30_000 }: { token: stri
   }
 
   return {
+    // Read-only, for questions: one GraphQL query (never a mutation) for open and closed issue counts per repo. Pull requests
+    // are a separate connection, so they are not counted. Repos come from the registry and travel only as variables.
+    // Throws on anything it cannot read exactly, so a caller never shows a made-up number.
+    async issueCounts(repos: readonly { owner: string; repo: string }[]): Promise<{ owner: string; repo: string; open: number; closed: number }[]> {
+      const vars = Object.fromEntries(repos.flatMap((r, i) => [[`o${i}`, r.owner], [`n${i}`, r.repo]]));
+      const query = `query(${repos.map((_, i) => `$o${i}: String!, $n${i}: String!`).join(", ")}) {
+${repos.map((_, i) => `  r${i}: repository(owner: $o${i}, name: $n${i}) { open: issues(states: OPEN) { totalCount } closed: issues(states: CLOSED) { totalCount } }`).join("\n")}
+}`;
+      const data = await octokit.graphql<Record<string, { open?: { totalCount?: unknown }; closed?: { totalCount?: unknown } } | null>>(query, { ...vars, request: deadline() });
+      return repos.map((r, i) => {
+        const open = data?.[`r${i}`]?.open?.totalCount, closed = data?.[`r${i}`]?.closed?.totalCount;
+        if (!Number.isInteger(open) || !Number.isInteger(closed)) throw new Error("issue counts unreadable");
+        return { ...r, open: open as number, closed: closed as number };
+      });
+    },
+
     // Owner, repo, labels and assignee come from the registry (caller), never from model output.
     async createIssue({ owner, repo, title, body, labels, assignee }: Created): Promise<CreateOutcome> {
       let res;

@@ -67,6 +67,14 @@ export const LATER_COLUMNS: [string, string][] = [
   ["first_create_at", "INTEGER"],
   ["target_repo", "TEXT"],
   ["outages", "INTEGER NOT NULL DEFAULT 0"],
-  ["clarify_ts", "TEXT"], // ts of the bot's one clarification question for a needs_info item
-  ["followup_text", "TEXT"], // the original author's one reply that re-runs triage
+  ["clarify_ts", "TEXT"], // ts of the bot's open clarification post for a needs_info item; NULL once the author answers it
+  ["followup_text", "TEXT"], // the original author's replies, oldest first, that re-run triage
+  ["clarify_rounds", "INTEGER NOT NULL DEFAULT 0"], // clarification posts made: questions, then the closing note
+  ["followup_count", "INTEGER NOT NULL DEFAULT 0"], // replies taken; a version, so a triage of older text cannot win
+  ["delay_notice_at", "INTEGER"], // when the one "your report is delayed" notice was claimed; never posted twice
 ];
+
+// Clarification: up to MAX_QUESTIONS questions, then one closing note. A thread whose closing note is out takes no more replies.
+export const MAX_QUESTIONS = 2;
+export const CLARIFY_CLOSED = MAX_QUESTIONS + 1;
+export const MAX_FOLLOWUPS = 10; // replies stored per item, so a chatty thread cannot grow the row without bound

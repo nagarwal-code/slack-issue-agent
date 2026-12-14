@@ -220,7 +220,7 @@ describe("replyIssue (reply-only recovery, plan section 4)", () => {
     w.store.update({ id, state: "issue_created", patch: { issue_url: "https://github.com/o/r/issues/1" } });
     await w.slack.postMessage({ channel: "C0000001A", thread_ts: ts, text: "Filed: https://github.com/o/r/issues/12" });
     await replyIssue(w.deps, id);
-    expect(w.slack.posts.at(-1)!.text).toBe("Filed: https://github.com/o/r/issues/1");
+    expect(w.slack.posts.at(-1)).toMatchObject({ text: "Issue created: https://github.com/o/r/issues/1", ref: `reply-ref:C0000001A:${ts}` });
     expect(w.store.getItem(id)?.state).toBe("replied");
   });
 
@@ -233,7 +233,16 @@ describe("replyIssue (reply-only recovery, plan section 4)", () => {
     expect(w.store.getItem(id)?.reply_ts).toBe(landed.ts);
   });
 
-  it("does not post twice if our reply already landed before a crash", async () => {
+  it("does not post twice if our reply already landed before a crash (found by its hidden ref)", async () => {
+    const { w, id, ts } = await createdButUnreplied();
+    const landed = await w.slack.postMessage({ channel: "C0000001A", thread_ts: ts, ref: `reply-ref:C0000001A:${ts}`, text: "Issue created: https://github.com/o/r/issues/7" });
+    const before = w.slack.posts.length;
+    await replyIssue(w.deps, id);
+    expect(w.slack.posts).toHaveLength(before);
+    expect(w.store.getItem(id)).toMatchObject({ state: "replied", reply_ts: landed.ts });
+  });
+
+  it("does not post twice if a pre-upgrade reply (visible text, no ref) already landed", async () => {
     const { w, id, ts } = await createdButUnreplied();
     const landed = await w.slack.postMessage({ channel: "C0000001A", thread_ts: ts, text: "Filed: https://github.com/o/r/issues/7" });
     const before = w.slack.posts.length;

@@ -20,7 +20,7 @@ async function file(w: World, approver: string, author = AUTHOR) {
   return item.id;
 }
 const state = (w: World, id: number) => w.store.getItem(id)!.state;
-const NOTE = /issues filed in the last hour, which is the limit/;
+const NOTE = /reached the limit of \d+ issues filed in the last hour/;
 const notes = (w: World) => w.slack.posts.filter((p) => NOTE.test(p.text));
 
 describe("5 issues per approving user per hour, applied at issue creation only", () => {

@@ -2,9 +2,10 @@ import { webApi, type App } from "@slack/bolt";
 
 // The only Slack call the handlers make. A seam, so tests use an in-memory fake and never a network.
 export type SlackApi = {
-  postMessage(a: { channel: string; thread_ts: string; text: string }): Promise<{ ts: string }>;
-  // Messages in a thread, oldest first, so recovery can tell whether our own post already landed.
-  threadMessages(a: { channel: string; thread_ts: string }): Promise<{ ts: string; user?: string; text?: string }[]>;
+  // `ref` travels as hidden message metadata, so recovery can find the post without showing users an internal id.
+  postMessage(a: { channel: string; thread_ts: string; text: string; ref?: string }): Promise<{ ts: string }>;
+  // Messages in a thread, oldest first, so recovery can tell whether our own post already landed (by its metadata `ref`).
+  threadMessages(a: { channel: string; thread_ts: string }): Promise<{ ts: string; user?: string; text?: string; ref?: string }[]>;
   // True for a person: not an app or bot user, not Slackbot, not deactivated. A reaction event carries no bot flag, so this is the check.
   isHuman(userId: string): Promise<boolean>;
   // True only when Slack says the channel is private (conversations.info needs groups:read and bot membership). A failure is thrown.
@@ -14,6 +15,8 @@ export type SlackApi = {
   // ALL channel messages newer than `oldest` (exclusive), oldest first, for the startup catch-up (a page cap guards runaway reads).
   history(a: { channel: string; oldest: string }): Promise<{ ts: string; user?: string; text?: string; thread_ts?: string; subtype?: string; bot_id?: string }[]>;
 };
+
+const REF_EVENT = "slack_agent_ref"; // metadata event_type: letters, digits, underscores only
 
 // The human check runs BEFORE the ack, and Slack wants the ack within 3 seconds. The bot's own client has no timeout and retries
 // for ~30 minutes, which would hold the ack for as long. The lookup gets its own client: a hard timeout, no retries, and a
@@ -27,9 +30,10 @@ export const slackApiFrom = (client: App["client"], lookup: App["client"] = clie
   const known = new Map<string, { human: boolean; until: number }>(); // answers only: a failure is never cached
   return {
 
-    async postMessage({ channel, thread_ts, text }) {
+    async postMessage({ channel, thread_ts, text, ref }) {
       // link_names off: no @name expansion. Callers also escape anything user-derived (escapeSlack).
-      const res = await client.chat.postMessage({ channel, thread_ts, text, link_names: false, unfurl_links: false, unfurl_media: false });
+      const metadata = ref ? { metadata: { event_type: REF_EVENT, event_payload: { ref } } } : {};
+      const res = await client.chat.postMessage({ channel, thread_ts, text, link_names: false, unfurl_links: false, unfurl_media: false, ...metadata });
       if (!res.ok || !res.ts) throw new Error("chat.postMessage returned no ts");
       return { ts: res.ts };
     },
@@ -72,9 +76,12 @@ export const slackApiFrom = (client: App["client"], lookup: App["client"] = clie
       const out: { ts: string; user?: string; text?: string }[] = [];
       let cursor: string | undefined;
       do {
-        const res = await client.conversations.replies({ channel, ts: thread_ts, limit: 200, cursor });
+        const res = await client.conversations.replies({ channel, ts: thread_ts, limit: 200, cursor, include_all_metadata: true });
         if (!res.ok) throw new Error("conversations.replies failed");
-        for (const m of res.messages ?? []) if (m.ts) out.push({ ts: m.ts, user: m.user, text: m.text });
+        for (const m of res.messages ?? []) {
+          const ref = m.metadata?.event_type === REF_EVENT ? (m.metadata.event_payload as Record<string, unknown> | undefined)?.ref : undefined;
+          if (m.ts) out.push({ ts: m.ts, user: m.user, text: m.text, ...(typeof ref === "string" ? { ref } : {}) });
+        }
         cursor = res.response_metadata?.next_cursor || undefined;
       } while (cursor);
       return out;

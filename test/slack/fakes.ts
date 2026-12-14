@@ -2,7 +2,7 @@ import type { CreateOutcome, FindOutcome } from "../../src/github/index.js";
 import type { SlackApi } from "../../src/slack/api.js";
 
 export function fakeSlack(opts: { failOn?: (text: string) => boolean; failReactions?: boolean; failError?: Error; bots?: string[]; lookupError?: Error; publicChannels?: string[]; channelError?: Error } = {}) {
-  const posts: { channel: string; thread_ts: string; text: string; ts: string }[] = [];
+  const posts: { channel: string; thread_ts: string; text: string; ts: string; ref?: string }[] = [];
   const reactions = new Map<string, { name: string; users: string[] }[]>(); // key: channel|ts
   const channelHistory: { channel: string; ts: string; user?: string; text?: string; thread_ts?: string; subtype?: string; bot_id?: string }[] = [];
   const api: SlackApi = {
@@ -22,7 +22,7 @@ export function fakeSlack(opts: { failOn?: (text: string) => boolean; failReacti
       return channelHistory.filter((m) => m.channel === channel && Number(m.ts) > Number(oldest)).sort((a, b) => Number(a.ts) - Number(b.ts));
     },
     async threadMessages({ channel, thread_ts }) {
-      return posts.filter((p) => p.channel === channel && p.thread_ts === thread_ts).map((p) => ({ ts: p.ts, user: BOT, text: p.text }));
+      return posts.filter((p) => p.channel === channel && p.thread_ts === thread_ts).map((p) => ({ ts: p.ts, user: BOT, text: p.text, ...(p.ref ? { ref: p.ref } : {}) }));
     },
     async postMessage(a) {
       if (opts.failOn?.(a.text)) throw opts.failError ?? new Error("slack down");
@@ -56,6 +56,14 @@ export function fakeGitHub(outcome: CreateOutcome | (() => CreateOutcome) = { ki
       const next = listings.length > 1 ? listings.shift()! : (listings[0] ?? { complete: true as const, matches: [] });
       if (next instanceof Error) throw next;
       return next;
+    },
+    // Read-only counts for questions: scripted per test; `countCalls` lets tests assert the ASK path's GitHub use.
+    counts: [] as { owner: string; repo: string; open: number; closed: number }[] | Error,
+    countCalls: 0,
+    async issueCounts(repos: readonly { owner: string; repo: string }[]) {
+      github.countCalls++;
+      if (github.counts instanceof Error) throw github.counts;
+      return repos.map((r) => (github.counts as { owner: string; repo: string; open: number; closed: number }[]).find((c) => c.repo === r.repo) ?? { ...r, open: 0, closed: 0 });
     },
     async createIssue(a: CreateArgs): Promise<CreateOutcome> {
       calls.push(a);
