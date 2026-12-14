@@ -8,7 +8,8 @@ import { TriageFailed } from "../triage/triage.js";
 import type { Triager } from "../triage/types.js";
 import { validateFreshTriage, validateTriage } from "../triage/validate.js";
 import type { SlackApi } from "./api.js";
-import { answer, askTopic, mentionsBot, type Topic } from "./ask.js";
+import { helpText, mentionsBot, postAnswer, respond, staticAnswer, type AskDeps } from "./ask.js";
+import type { Assistant } from "./assistant.js";
 import type { Settings } from "./settings.js";
 import { LEASE_MS } from "../recovery/config.js";
 import { clarifyRefFor, clarifyText, closingText, DELAY_NOTICE, proposalText, refFor, replyRefFor } from "./text.js";
@@ -19,6 +20,7 @@ export type Deps = {
   store: Store;
   slack: SlackApi;
   triage: Triager;
+  assistant: Assistant; // text-only model for @mention questions; no tools
   github: Pick<ReturnType<typeof createGitHub>, "createIssue" | "findByMarker" | "login" | "issueCounts">;
   registry: Registry;
   settings: Settings;
@@ -71,11 +73,16 @@ function persistMessage(d: Deps, meta: { eventId: string; teamId: string; type: 
   const r = d.store.ingest({ ...meta, channelId: e.channel, messageTs: e.ts, threadTs: e.thread_ts, author: e.user, text: e.text });
   if (r.kind === "followup") return () => processItem(d, r.item.id); // the item is `received` again, with the reply stored
   if (r.kind === "thread_reply") {
-    // A question to the bot under one of its threads. At most once: the event is already recorded (ingest), so a redelivery
-    // is a duplicate_event and gets no job.
-    const topic = askTopic(e.text, d.botUserId);
-    if (topic) return () => ask(d, { channel: e.channel, thread_ts: r.root.thread_ts ?? r.root.message_ts, topic });
-    return void d.log.info({ reason: "reply_in_known_thread" });
+    // A mention under one of the bot's threads. At most once: the event is already recorded (ingest), so a redelivery is a
+    // duplicate_event and gets no job. A report here is not filed (it belongs to someone else's thread): say how to report.
+    if (!mentionsBot(e.text, d.botUserId)) return void d.log.info({ reason: "reply_in_known_thread" });
+    const thread_ts = r.root.thread_ts ?? r.root.message_ts, text = e.text;
+    return async () => {
+      const a = askDeps(d);
+      const res = await respond(a, text);
+      const out = res.kind === "answer" ? res : { text: staticAnswer("how_to_report", d.registry, ISSUE_LIMIT.max), source: "report_in_thread" };
+      await postAnswer(a, { channel: e.channel, thread_ts, ...out });
+    };
   }
   if (r.kind !== "new") return void d.log.info({ reason: r.kind });
   return () => processItem(d, r.item.id);
@@ -142,9 +149,11 @@ export async function persistChecked(d: Deps, body: unknown): Promise<Job | unde
 
 const threadOf = (i: Item) => i.thread_ts ?? i.message_ts;
 
-// The ASK path gets only what it needs: Slack posting and GitHub reads. It cannot create an issue.
-const ask = (d: Deps, a: { channel: string; thread_ts: string; topic: Topic | "help" }) =>
-  answer({ slack: d.slack, github: { issueCounts: d.github.issueCounts }, registry: d.registry, issueLimit: ISSUE_LIMIT.max, log: d.log }, a);
+// The ASK path gets only what it needs: Slack posting, GitHub reads and the text-only assistant. It cannot create an issue.
+const askDeps = (d: Deps): AskDeps => ({
+  slack: d.slack, github: { issueCounts: d.github.issueCounts }, registry: d.registry, issueLimit: ISSUE_LIMIT.max,
+  assistant: d.assistant, botUserId: d.botUserId, log: d.log,
+});
 
 // Our own post in this thread carrying `ref`: hidden metadata now, or (`legacy`) the visible text older versions posted.
 async function landedPost(d: Deps, channel: string, thread_ts: string, ref: string, legacy: (text: string) => boolean) {
@@ -177,12 +186,16 @@ export async function processItem(d: Deps, id: number): Promise<void> {
   const item = d.store.getItem(id);
   if (!item || item.state !== "received") return;
 
-  // ASK: a question to the bot is answered, never triaged, so it can never become a proposal. The item is closed BEFORE
-  // posting, so a redelivery, the startup catch-up or the sweeper can never answer twice (at most once).
-  const topic = item.followup_count === 0 ? askTopic(item.text, d.botUserId) : undefined;
-  if (topic) {
-    if (d.store.transition({ id, from: "received", to: "ignored", expect: { followup_count: 0 } }) !== "applied") return;
-    return ask(d, { channel: item.channel_id, thread_ts: threadOf(item), topic });
+  // ASK: a message that mentions the bot and is a question is answered, never triaged, so it can never become a proposal.
+  // The item is closed BEFORE posting, so a redelivery, the startup catch-up or the sweeper can never answer twice.
+  // A mention that is a report falls through to triage like any other message.
+  if (item.followup_count === 0 && mentionsBot(item.text, d.botUserId)) {
+    const a = askDeps(d);
+    const res = await respond(a, item.text);
+    if (res.kind === "answer") {
+      if (d.store.transition({ id, from: "received", to: "ignored", expect: { followup_count: 0 } }) !== "applied") return;
+      return postAnswer(a, { channel: item.channel_id, thread_ts: threadOf(item), text: res.text, source: res.source });
+    }
   }
 
   const input = item.followup_text === null ? { text: item.text } : { text: item.text, threadText: item.followup_text };
@@ -211,7 +224,8 @@ export async function processItem(d: Deps, id: number): Promise<void> {
     if (d.store.transition({ id, from: "classified", to: o.decision === "ignore" ? "ignored" : "needs_info" }) !== "applied") return;
     if (o.decision === "needs_info") return void (await clarifyItem(d, id));
     // Mentioned, but neither a question we can answer nor an issue: say so, so a mention never meets silence.
-    if (item.followup_count === 0 && mentionsBot(item.text, d.botUserId)) await ask(d, { channel: item.channel_id, thread_ts: threadOf(item), topic: "help" });
+    if (item.followup_count === 0 && mentionsBot(item.text, d.botUserId))
+      await postAnswer(askDeps(d), { channel: item.channel_id, thread_ts: threadOf(item), text: helpText(askDeps(d)), source: "help" });
     return;
   }
 

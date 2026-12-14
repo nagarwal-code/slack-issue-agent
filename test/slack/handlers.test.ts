@@ -6,7 +6,7 @@ import { persist, persistChecked, type Deps } from "../../src/slack/handlers.js"
 import { openStore } from "../../src/store/store.js";
 import { TriageFailed } from "../../src/triage/triage.js";
 import { tempDbPath } from "../store/helpers.js";
-import { APPROVER, APPROVER2, AUTHOR, BOT, CHANNEL, fakeGitHub, fakeLog, fakeSlack, msgBody, output, reactionBody } from "./fakes.js";
+import { fakeAssistant, APPROVER, APPROVER2, AUTHOR, BOT, CHANNEL, fakeGitHub, fakeLog, fakeSlack, msgBody, output, reactionBody } from "./fakes.js";
 
 const registry = loadRegistry("registry.json");
 const settings = { channels: [CHANNEL] };
@@ -17,7 +17,7 @@ function setup(o: { triage?: Deps["triage"]; github?: ReturnType<typeof fakeGitH
   const slack = o.slack ?? fakeSlack();
   const log = fakeLog();
   const triage = o.triage ?? (async () => output());
-  const deps: Deps = { store, slack, triage, github, registry, settings, botUserId: BOT, log, now: () => 1_000 };
+  const deps: Deps = { store, slack, triage, github, registry, settings, assistant: fakeAssistant(), botUserId: BOT, log, now: () => 1_000 };
   const run = async (body: unknown) => {
     const job = await persistChecked(deps, body); // the receiver's real entry point, so approvals go through the human check
     await job?.();

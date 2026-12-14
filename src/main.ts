@@ -11,11 +11,12 @@ import { sweepOnce } from "./recovery/sweep.js";
 import { loadRegistry, registryDescriptions } from "./registry.js";
 import { newLookupClient, slackApiFrom } from "./slack/api.js";
 import { assertPrivateChannels } from "./slack/privacy.js";
-import { persistChecked, type Deps } from "./slack/handlers.js";
+import { ISSUE_LIMIT, persistChecked, type Deps } from "./slack/handlers.js";
 import { PersistFirstReceiver } from "./slack/receiver.js";
 import { loadSettings } from "./slack/settings.js";
 import { dbPath, openStore } from "./store/store.js";
-import { createTriager, newClient } from "./triage/triage.js";
+import { createTriager, MODEL, newClient } from "./triage/triage.js";
+import { assistantFacts, createAssistant } from "./slack/assistant.js";
 
 const STARTUP_LOOKUP_MS = 10_000;
 const CATCHUP_MAX = 1000; // messages per channel fed at startup; more is logged as dropped
@@ -65,6 +66,8 @@ async function main() {
     slack,
     recheck: new Set<number>(),
     triage: createTriager({ client: newClient(), registry: registryDescriptions(registry) }),
+    // maxRetries 0: an asker is waiting, and the fixed fallback answer is better than a long retry-after sleep.
+    assistant: createAssistant({ client: newClient(0), deadlineMs: 30_000, facts: assistantFacts({ registry, model: MODEL, issueLimit: ISSUE_LIMIT.max }) }),
     github: createGitHub({ token: config.githubToken }),
   };
   const startupBefore = Date.now(); // items older than this predate the process: no live handler holds them

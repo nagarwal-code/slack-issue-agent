@@ -6,7 +6,7 @@ import { applyExistingApproval, persist, persistChecked, type Deps } from "../..
 import { sweepOnce } from "../../src/recovery/sweep.js";
 import { openStore } from "../../src/store/store.js";
 import { tempDbPath } from "../store/helpers.js";
-import { APPROVER, APPROVER2, AUTHOR, BOT, CHANNEL, MEMBER3, OTHER_BOT, fakeGitHub, fakeLog, fakeSlack, msgBody, output, reactionBody } from "./fakes.js";
+import { fakeAssistant, APPROVER, APPROVER2, AUTHOR, BOT, CHANNEL, MEMBER3, OTHER_BOT, fakeGitHub, fakeLog, fakeSlack, msgBody, output, reactionBody } from "./fakes.js";
 
 const registry = loadRegistry("registry.json");
 
@@ -15,7 +15,7 @@ function setup(o: { slack?: ReturnType<typeof fakeSlack>; github?: ReturnType<ty
   const github = o.github ?? fakeGitHub();
   const slack = o.slack ?? fakeSlack();
   const log = fakeLog();
-  const deps: Deps = { store, slack, github, registry, settings: { channels: [CHANNEL] }, botUserId: BOT, log, now: () => 1_000, triage: async () => output(), recheck: new Set<number>() };
+  const deps: Deps = { store, slack, github, registry, settings: { channels: [CHANNEL] }, assistant: fakeAssistant(), botUserId: BOT, log, now: () => 1_000, triage: async () => output(), recheck: new Set<number>() };
   // Every event goes through persistChecked, the entry point main.ts wires to the receiver.
   const run = async (body: unknown) => {
     const job = await persistChecked(deps, body);

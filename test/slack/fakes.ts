@@ -104,3 +104,16 @@ export const reactionBody = (o: { user?: string; reaction?: string; channel?: st
 
 // project_evidence "web" is in the default message text, so the default output passes validateFreshTriage.
 export const output = (o: Record<string, unknown> = {}) => ({ injected_text: "", project_evidence: "web", decision: "actionable", kind: "bug", project: "web", title: "Web login fails", summary: "Users cannot log in on web.", ...o });
+
+// A scripted @mention assistant. `questions` is what reached the model. The default has no model at all (it always fails as
+// unavailable), so tests that don't care about Q&A exercise the fixed fallback answers.
+export function fakeAssistant(...replies: (unknown | Error)[]) {
+  const questions: string[] = [];
+  const fn = async (q: string) => {
+    questions.push(q);
+    const r = replies.length > 1 ? replies.shift() : replies[0];
+    if (r === undefined || r instanceof Error) throw r ?? Object.assign(new Error("unavailable"), { reason: "unavailable" });
+    return r;
+  };
+  return Object.assign(fn, { questions });
+}

@@ -1,11 +1,13 @@
 import type { createGitHub } from "../github/index.js";
 import type { Registry } from "../registry.js";
 import type { SlackApi } from "./api.js";
+import { AssistantReply, type Assistant } from "./assistant.js";
 import { escapeSlack } from "./text.js";
 
-// The ASK path: a question addressed to the bot (@mention) gets a fixed answer, or issue counts read from GitHub.
-// Deterministic on purpose: no model call, and no Slack text ever reaches the reply, so an injected instruction has nothing
-// to speak through and no statistic can be invented. Read-only by construction: it only gets `issueCounts`.
+// The ASK path: a message that @mentions the bot. The assistant model decides whether it is a question or a report and
+// answers questions from a fixed fact sheet (assistant.ts). Issue numbers never come from the model: they are read from
+// GitHub here. Read-only by construction: this module gets Slack posting, GitHub reads and a text-only model, nothing else.
+// The fixed answers below are the fallback when the model is unavailable.
 
 export type Topic = "capabilities" | "how_it_works" | "how_to_report" | "approval" | "issue_counts";
 export type AskDeps = {
@@ -13,6 +15,8 @@ export type AskDeps = {
   github: Pick<ReturnType<typeof createGitHub>, "issueCounts">;
   registry: Registry;
   issueLimit: number;
+  assistant: Assistant;
+  botUserId: string;
   log: { info(o: Record<string, unknown>): void; error(o: Record<string, unknown>): void };
 };
 
@@ -20,7 +24,8 @@ const mentionOf = (botId: string) => new RegExp(`<@${botId}(\\|[^>]*)?>`);
 export const mentionsBot = (text: string, botId: string): boolean => mentionOf(botId).test(text);
 const stripMentions = (text: string): string => text.replace(/<@[A-Z0-9]+(\|[^>]*)?>/g, " ").replace(/\s+/g, " ").trim();
 
-const QUESTION = /\?\s*$|^(what|how|which|who|when|where|why|can|could|do|does|is|are|show|list|tell|give|help)\b/i;
+export const readsAsQuestion = (text: string): boolean => QUESTION.test(stripMentions(text).toLowerCase());
+const QUESTION = /\?\s*$|^(what|how|which|who|when|where|why|can|could|do|does|is|are|show|list|tell|give|help|explain|describe)\b/i;
 
 // The topic of a mention that reads as a question, or undefined (a report, or a question we cannot answer: triage decides).
 export function askTopic(text: string, botId: string): Topic | undefined {
@@ -95,24 +100,58 @@ export function countsAnswer(counts: { repo: string; open: number; closed: numbe
 
 export const GITHUB_UNAVAILABLE = "I couldn't reach GitHub just now, so I don't have issue numbers. Please try again in a few minutes.";
 export const NOT_UNDERSTOOD = "I didn't find an issue to track in that message, and I'm not sure how to answer it.";
+export const BUSY = "I can't answer questions in detail right now because I'm a little backed up. Please try again in a few minutes.";
 
-// Posts the answer in the thread. Callers make it at most once (a CAS or the event's dedupe) BEFORE calling this.
-export async function answer(d: AskDeps, a: { channel: string; thread_ts: string; topic: Topic | "help" }): Promise<void> {
-  let text: string;
-  if (a.topic === "issue_counts") {
-    try {
-      text = countsAnswer(await d.github.issueCounts(Object.values(d.registry).map((p) => ({ owner: p.owner, repo: p.repo }))));
-    } catch (e) {
-      d.log.error({ reason: "issue_counts_failed", err: String(e) });
-      text = GITHUB_UNAVAILABLE;
-    }
-  } else if (a.topic === "help") {
-    text = `${NOT_UNDERSTOOD}\n\n${staticAnswer("capabilities", d.registry, d.issueLimit)}`;
-  } else text = staticAnswer(a.topic, d.registry, d.issueLimit);
+export type Response = { kind: "report" } | { kind: "answer"; text: string; source: string };
+
+async function counts(d: AskDeps): Promise<Response> {
   try {
-    await d.slack.postMessage({ channel: a.channel, thread_ts: a.thread_ts, text });
-    d.log.info({ reason: "question_answered", topic: a.topic });
+    const c = await d.github.issueCounts(Object.values(d.registry).map((p) => ({ owner: p.owner, repo: p.repo })));
+    return { kind: "answer", text: countsAnswer(c), source: "github_counts" };
   } catch (e) {
-    d.log.error({ reason: "answer_post_failed", topic: a.topic, err: String(e) }); // at most once: the asker can ask again
+    d.log.error({ reason: "issue_counts_failed", err: String(e) });
+    return { kind: "answer", text: GITHUB_UNAVAILABLE, source: "github_unavailable" };
+  }
+}
+
+// When the model can't help: a fixed answer if the topic is clear, a short "try again" if it reads as a question, and
+// otherwise triage, so a report that mentions the bot is never lost.
+function fallback(d: AskDeps, topic: Topic | undefined, text: string): Response {
+  if (topic && topic !== "issue_counts") return { kind: "answer", text: staticAnswer(topic, d.registry, d.issueLimit), source: `fixed_${topic}` };
+  if (readsAsQuestion(text)) return { kind: "answer", text: `${BUSY}\n\n${staticAnswer("capabilities", d.registry, d.issueLimit)}`, source: "busy" };
+  return { kind: "report" };
+}
+
+// What to do with a message that mentions the bot. Makes no write anywhere: the caller makes the answer at most once.
+export async function respond(d: AskDeps, text: string): Promise<Response> {
+  const topic = askTopic(text, d.botUserId);
+  if (topic === "issue_counts") return counts(d); // live data is the whole answer: no model tokens needed
+  let raw: unknown;
+  try {
+    raw = await d.assistant(stripMentions(text));
+  } catch (e) {
+    d.log.error({ reason: "assistant_unavailable", why: (e as { reason?: string }).reason ?? String(e) });
+    return fallback(d, topic, text);
+  }
+  const r = AssistantReply.safeParse(raw);
+  if (!r.success || (r.data.intent === "question" && !r.data.issue_counts && r.data.answer === "")) {
+    d.log.error({ reason: "assistant_invalid" });
+    return fallback(d, topic, text);
+  }
+  if (r.data.intent === "report") return { kind: "report" };
+  if (r.data.issue_counts) return counts(d);
+  // Model text is escaped like any untrusted text: it cannot ping anyone or post a live link.
+  return { kind: "answer", text: escapeSlack(r.data.answer), source: "assistant" };
+}
+
+export const helpText = (d: AskDeps): string => `${NOT_UNDERSTOOD}\n\n${staticAnswer("capabilities", d.registry, d.issueLimit)}`;
+
+// Posts in the thread. Callers make it at most once (a CAS or the event's dedupe) BEFORE calling this.
+export async function postAnswer(d: AskDeps, a: { channel: string; thread_ts: string; text: string; source: string }): Promise<void> {
+  try {
+    await d.slack.postMessage({ channel: a.channel, thread_ts: a.thread_ts, text: a.text });
+    d.log.info({ reason: "question_answered", source: a.source });
+  } catch (e) {
+    d.log.error({ reason: "answer_post_failed", source: a.source, err: String(e) }); // at most once: the asker can ask again
   }
 }
