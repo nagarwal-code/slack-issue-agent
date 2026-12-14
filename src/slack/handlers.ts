@@ -1,15 +1,18 @@
 import { z } from "zod";
 import { buildIssueBody, type createGitHub } from "../github/index.js";
 import type { Registry } from "../registry.js";
+import { CLARIFY_CLOSED, MAX_QUESTIONS } from "../store/schema.js";
 import type { State } from "../store/states.js";
 import type { Store, Item } from "../store/store.js";
 import { TriageFailed } from "../triage/triage.js";
 import type { Triager } from "../triage/types.js";
 import { validateFreshTriage, validateTriage } from "../triage/validate.js";
 import type { SlackApi } from "./api.js";
+import { helpText, mentionsBot, postAnswer, respond, staticAnswer, type AskDeps } from "./ask.js";
+import type { Assistant } from "./assistant.js";
 import type { Settings } from "./settings.js";
 import { LEASE_MS } from "../recovery/config.js";
-import { clarifyRefFor, clarifyText, proposalText, refFor } from "./text.js";
+import { clarifyRefFor, clarifyText, closingText, DELAY_NOTICE, proposalText, refFor, replyRefFor } from "./text.js";
 
 type Log = { info(o: Record<string, unknown>, m?: string): void; warn(o: Record<string, unknown>, m?: string): void; error(o: Record<string, unknown>, m?: string): void };
 
@@ -17,7 +20,8 @@ export type Deps = {
   store: Store;
   slack: SlackApi;
   triage: Triager;
-  github: Pick<ReturnType<typeof createGitHub>, "createIssue" | "findByMarker" | "login">;
+  assistant: Assistant; // text-only model for @mention questions; no tools
+  github: Pick<ReturnType<typeof createGitHub>, "createIssue" | "findByMarker" | "login" | "issueCounts">;
   registry: Registry;
   settings: Settings;
   botUserId: string;
@@ -68,7 +72,18 @@ function persistMessage(d: Deps, meta: { eventId: string; teamId: string; type: 
 
   const r = d.store.ingest({ ...meta, channelId: e.channel, messageTs: e.ts, threadTs: e.thread_ts, author: e.user, text: e.text });
   if (r.kind === "followup") return () => processItem(d, r.item.id); // the item is `received` again, with the reply stored
-  if (r.kind === "thread_reply") return void d.log.info({ reason: "reply_in_known_thread" });
+  if (r.kind === "thread_reply") {
+    // A mention under one of the bot's threads. At most once: the event is already recorded (ingest), so a redelivery is a
+    // duplicate_event and gets no job. A report here is not filed (it belongs to someone else's thread): say how to report.
+    if (!mentionsBot(e.text, d.botUserId)) return void d.log.info({ reason: "reply_in_known_thread" });
+    const thread_ts = r.root.thread_ts ?? r.root.message_ts, text = e.text;
+    return async () => {
+      const a = askDeps(d);
+      const res = await respond(a, text);
+      const out = res.kind === "answer" ? res : { text: staticAnswer("how_to_report", d.registry, ISSUE_LIMIT.max), source: "report_in_thread" };
+      await postAnswer(a, { channel: e.channel, thread_ts, ...out });
+    };
+  }
   if (r.kind !== "new") return void d.log.info({ reason: r.kind });
   return () => processItem(d, r.item.id);
 }
@@ -81,7 +96,7 @@ function persistDeleted(d: Deps, meta: { eventId: string; teamId: string; type: 
   if (!item || !cancellable.includes(item.state)) return void d.log.info({ reason: "deleted_no_effect" });
   const res = d.store.transition({ id: item.id, from: item.state as "received", to: "ignored", patch: { last_error: "source_deleted" }, event: meta });
   if (res !== "applied") return void d.log.info({ reason: res });
-  return item.state === "needs_info" ? undefined : () => note(d, item, "The source message was deleted, so this proposal is cancelled."); // nothing was proposed
+  return item.state === "needs_info" ? undefined : () => note(d, item, "The original message was deleted, so I've cancelled this proposal."); // nothing was proposed
 }
 
 // Everything about a ✅ that needs no Slack call. Returns the proposal it would approve and who reacted, or logs why not.
@@ -133,6 +148,17 @@ export async function persistChecked(d: Deps, body: unknown): Promise<Job | unde
 }
 
 const threadOf = (i: Item) => i.thread_ts ?? i.message_ts;
+
+// The ASK path gets only what it needs: Slack posting, GitHub reads and the text-only assistant. It cannot create an issue.
+const askDeps = (d: Deps): AskDeps => ({
+  slack: d.slack, github: { issueCounts: d.github.issueCounts }, registry: d.registry, issueLimit: ISSUE_LIMIT.max,
+  assistant: d.assistant, botUserId: d.botUserId, log: d.log,
+});
+
+// Our own post in this thread carrying `ref`: hidden metadata now, or (`legacy`) the visible text older versions posted.
+async function landedPost(d: Deps, channel: string, thread_ts: string, ref: string, legacy: (text: string) => boolean) {
+  return (await d.slack.threadMessages({ channel, thread_ts })).find((m) => m.user === d.botUserId && (m.ref === ref || (m.text !== undefined && legacy(m.text))));
+}
 // What the issue and the proposal show as "the original": the message, plus the author's one follow-up if there was one.
 const reportText = (i: Item): string => (i.followup_text === null ? i.text : `${i.text}\n\nFollow-up from the original poster:\n${i.followup_text}`);
 
@@ -160,6 +186,18 @@ export async function processItem(d: Deps, id: number): Promise<void> {
   const item = d.store.getItem(id);
   if (!item || item.state !== "received") return;
 
+  // ASK: a message that mentions the bot and is a question is answered, never triaged, so it can never become a proposal.
+  // The item is closed BEFORE posting, so a redelivery, the startup catch-up or the sweeper can never answer twice.
+  // A mention that is a report falls through to triage like any other message.
+  if (item.followup_count === 0 && mentionsBot(item.text, d.botUserId)) {
+    const a = askDeps(d);
+    const res = await respond(a, item.text);
+    if (res.kind === "answer") {
+      if (d.store.transition({ id, from: "received", to: "ignored", expect: { followup_count: 0 } }) !== "applied") return;
+      return postAnswer(a, { channel: item.channel_id, thread_ts: threadOf(item), text: res.text, source: res.source });
+    }
+  }
+
   const input = item.followup_text === null ? { text: item.text } : { text: item.text, threadText: item.followup_text };
   let raw: unknown;
   try {
@@ -169,17 +207,25 @@ export async function processItem(d: Deps, id: number): Promise<void> {
     // Transient, or a config fault: the item stays `received` and the sweeper retries it with backoff.
     const why = e instanceof TriageFailed ? e.reason : "unexpected";
     markFailure(d, id, "received", e instanceof TriageFailed && e.transient ? "outage" : "error", `triage_${why}`);
-    return void d.log.error({ reason: "triage_unavailable", itemId: id, why });
+    d.log.error({ reason: "triage_unavailable", itemId: id, why });
+    // Rate limits can last hours (daily token quota), so tell the poster once that the report is in. Retries are unchanged.
+    if (why === "rate_limited" && d.store.claimDelayNotice(id)) await note(d, item, DELAY_NOTICE);
+    return;
   }
 
   const v = validateFreshTriage(raw, Object.keys(d.registry), input);
   if (!v.ok) return failTriage(d, item, v.reason);
   const o = v.output;
   const triage_json = JSON.stringify(o);
+  const fresh = { followup_count: item.followup_count }; // a reply that arrived during this triage wins: its own job re-runs it
 
   if (o.decision !== "actionable") {
-    if (d.store.transition({ id, from: "received", to: "classified", patch: { triage_json } }) !== "applied") return;
-    if (d.store.transition({ id, from: "classified", to: o.decision === "ignore" ? "ignored" : "needs_info" }) === "applied" && o.decision === "needs_info") await clarifyItem(d, id);
+    if (d.store.transition({ id, from: "received", to: "classified", patch: { triage_json }, expect: fresh }) !== "applied") return;
+    if (d.store.transition({ id, from: "classified", to: o.decision === "ignore" ? "ignored" : "needs_info" }) !== "applied") return;
+    if (o.decision === "needs_info") return void (await clarifyItem(d, id));
+    // Mentioned, but neither a question we can answer nor an issue: say so, so a mention never meets silence.
+    if (item.followup_count === 0 && mentionsBot(item.text, d.botUserId))
+      await postAnswer(askDeps(d), { channel: item.channel_id, thread_ts: threadOf(item), text: helpText(askDeps(d)), source: "help" });
     return;
   }
 
@@ -187,27 +233,33 @@ export async function processItem(d: Deps, id: number): Promise<void> {
     triage_json, project: o.project!, kind: o.kind!, issue_title: o.title,
     issue_body: buildIssueBody({ channel: item.channel_id, ts: item.message_ts, original: reportText(item), summary: o.summary }),
   };
-  if (d.store.transition({ id, from: "received", to: "classified", patch }) !== "applied") return;
+  if (d.store.transition({ id, from: "received", to: "classified", patch, expect: fresh }) !== "applied") return;
   await proposeItem(d, id);
 }
 
-// Asks the author for detail, once. Holds the item lease while it works, so the live job and the sweeper never both post;
-// `held` is for the sweeper, which already leased the item. The question is found by its ref before posting, so a crash
-// between the post and the write cannot produce a second one. Returns the failure kind, or undefined when there is nothing to retry.
+// Asks the author for what triage says is missing: up to MAX_QUESTIONS rounds, then a closing note. Holds the item lease while it
+// works, so the live job and the sweeper never both post; `held` is for the sweeper, which already leased the item. Each round's
+// post is found by its ref before posting, so a crash between the post and the write cannot produce a second one.
+// Returns the failure kind, or undefined when there is nothing to retry.
 export async function clarifyItem(d: Deps, id: number, held = false): Promise<"outage" | "error" | undefined> {
   const now = (d.now ?? Date.now)();
   if (!held && !d.store.claim({ id, state: "needs_info", now, until: now + LEASE_MS })) return; // someone else holds it
   try {
     const item = d.store.getItem(id);
-    if (!item || item.state !== "needs_info" || item.clarify_ts !== null || item.followup_text !== null) return;
+    if (!item || item.state !== "needs_info" || item.clarify_ts !== null || item.clarify_rounds >= CLARIFY_CLOSED) return;
     // The answer is matched to its item through thread_ts. A message that is itself a reply in someone else's thread has no
     // such match (its answer would become a new item), so it is never asked.
     if (item.thread_ts !== null && item.thread_ts !== item.message_ts) return;
     const thread_ts = threadOf(item);
-    const ref = clarifyRefFor(item.channel_id, item.message_ts);
-    const landed = (await d.slack.threadMessages({ channel: item.channel_id, thread_ts })).find((m) => m.user === d.botUserId && m.text?.includes(ref));
-    const ts = landed ? landed.ts : (await d.slack.postMessage({ channel: item.channel_id, thread_ts, text: clarifyText({ channel: item.channel_id, ts: item.message_ts, keys: Object.keys(d.registry) }) })).ts;
-    d.store.setClarified(id, ts);
+    const round = item.clarify_rounds + 1;
+    const stored = validateTriage(safeParse(item.triage_json), Object.keys(d.registry));
+    const missing = stored.ok ? stored.output.missing : [];
+    const repos = Object.values(d.registry).map((p) => p.repo);
+    const text = round > MAX_QUESTIONS ? closingText({ missing, repos }) : clarifyText({ round, missing, repos });
+    const ref = clarifyRefFor(item.channel_id, item.message_ts, round);
+    const landed = await landedPost(d, item.channel_id, thread_ts, ref, (t) => round === 1 && t.includes(ref));
+    const ts = landed ? landed.ts : (await d.slack.postMessage({ channel: item.channel_id, thread_ts, ref, text })).ts;
+    d.store.setClarified({ id, ts, round, followupCount: item.followup_count });
   } catch (e) {
     d.log.error({ reason: "clarify_post_failed", itemId: id, err: String(e) });
     return (e as { data?: { error?: unknown } } | null)?.data?.error === "thread_not_found" ? "error" : failureKind(e); // the thread was deleted: retrying cannot help
@@ -224,7 +276,7 @@ export async function proposeItem(d: Deps, id: number): Promise<void> {
   if (!out.ok || out.output.decision !== "actionable") {
     // The stored triage can't be trusted any more (for example the registry changed). A human decides.
     d.store.transition({ id, from: "classified", to: "needs_human", patch: { last_error: "stored_triage_invalid" } });
-    return note(d, item, "I couldn't resume this item because its stored triage is no longer valid, so a human needs to look.");
+    return note(d, item, "Something went wrong on my side while preparing this issue, so I've flagged it for a teammate to review.");
   }
   if (d.store.transition({ id, from: "classified", to: "proposal_posting" }) !== "applied") return;
   await postProposal(d, id);
@@ -247,17 +299,17 @@ export async function postProposal(d: Deps, id: number): Promise<void> {
   const triage = validateTriage(safeParse(item.triage_json), Object.keys(d.registry));
   if (!project || !triage.ok) {
     d.store.transition({ id, from: "proposal_posting", to: "needs_human", patch: { last_error: "stored_triage_invalid" } });
-    return note(d, item, "I couldn't resume this item because its stored triage is no longer valid, so a human needs to look.");
+    return note(d, item, "Something went wrong on my side while preparing this issue, so I've flagged it for a teammate to review.");
   }
   const thread_ts = threadOf(item);
   try {
     const ref = refFor(item.channel_id, item.message_ts);
-    const landed = (await d.slack.threadMessages({ channel: item.channel_id, thread_ts })).find((m) => m.user === d.botUserId && m.text?.includes(ref));
+    const landed = await landedPost(d, item.channel_id, thread_ts, ref, (t) => t.includes(ref));
     const ts = landed
       ? landed.ts
       : (await d.slack.postMessage({
-          channel: item.channel_id, thread_ts,
-          text: proposalText({ channel: item.channel_id, ts: item.message_ts, owner: project.owner, repo: project.repo, kind: item.kind, title: item.issue_title, summary: triage.output.summary, original: reportText(item) }),
+          channel: item.channel_id, thread_ts, ref,
+          text: proposalText({ owner: project.owner, repo: project.repo, kind: item.kind, title: item.issue_title, summary: triage.output.summary }),
         })).ts;
     if (d.store.transition({ id, from: "proposal_posting", to: "proposed", patch: { proposal_ts: ts } }) !== "applied") return;
   } catch (e) {
@@ -298,8 +350,9 @@ export async function applyExistingApproval(d: Deps, id: number): Promise<void> 
 }
 
 async function failTriage(d: Deps, item: Item, reason: string): Promise<void> {
-  if (d.store.transition({ id: item.id, from: "received", to: "triage_failed", patch: { last_error: reason } }) !== "applied") return;
-  await note(d, item, "I couldn't triage this message automatically, so a human should take a look.");
+  // A reply that arrived during this triage wins (followup_count): its own job triages the newer text.
+  if (d.store.transition({ id: item.id, from: "received", to: "triage_failed", patch: { last_error: reason }, expect: { followup_count: item.followup_count } }) !== "applied") return;
+  await note(d, item, "I wasn't able to process this message automatically, so I've flagged it for a teammate to review.");
 }
 
 // Post-ack: file the issue. Only the caller whose approved -> issue_creating CAS changed the row may call GitHub.
@@ -337,7 +390,7 @@ export async function fileIssue(d: Deps, id: number): Promise<void> {
     const first = item.outages === 0;
     d.store.update({ id, state: "approved", patch: { last_error: "outage:user_rate_limited", ...(first ? { outages: 1 } : {}) } });
     d.log.warn({ reason: "user_rate_limited", itemId: id });
-    if (first) await note(d, item, `The member who approved this has already had ${ISSUE_LIMIT.max} issues filed in the last hour, which is the limit. It stays approved and will be filed automatically once the hour allows.`);
+    if (first) await note(d, item, `This is approved, but the approver has reached the limit of ${ISSUE_LIMIT.max} issues filed in the last hour. I'll create it automatically once the hour allows.`);
     return;
   }
   if (started !== "applied") return;
@@ -346,7 +399,7 @@ export async function fileIssue(d: Deps, id: number): Promise<void> {
   if (!project || !target || !label || !item.issue_title || !item.issue_body) {
     // Cannot happen for an item we proposed. Never guess a repo.
     d.store.transition({ id, from: "issue_creating", to: "needs_human", patch: { last_error: "incomplete_item" } });
-    return note(d, item, "I couldn't file this issue because its stored details were incomplete. A human needs to look.");
+    return note(d, item, "I couldn't create this issue because some of its details are missing, so I've flagged it for a teammate to review.");
   }
 
   let outcome;
@@ -361,10 +414,10 @@ export async function fileIssue(d: Deps, id: number): Promise<void> {
     if (d.store.transition({ id, from: "issue_creating", to: "issue_created", patch: { issue_number: outcome.number, issue_url: outcome.url } }) === "applied") await replyIssue(d, id);
   } else if (outcome.kind === "failed") {
     d.store.transition({ id, from: "issue_creating", to: "failed", patch: { last_error: `github_${outcome.status}` } });
-    await note(d, item, `GitHub refused to create the issue (HTTP ${outcome.status}). Nothing was created, and I won't retry.`);
+    await note(d, item, "GitHub declined to create this issue, so nothing was created. I've flagged it for a teammate to review.");
   } else if (outcome.kind === "rate_limited") {
     d.store.transition({ id, from: "issue_creating", to: "needs_human", patch: { last_error: "rate_limited" } });
-    await note(d, item, "GitHub rate limit hit, so the issue was not created. I won't retry automatically: a human should check and re-file.");
+    await note(d, item, "GitHub is limiting requests right now, so this issue wasn't created. I've flagged it for a teammate to review.");
   } else {
     // Ambiguous: the issue may exist. Never retried here; the sweeper reconciles through the marker (src/recovery/reconcile.ts).
     d.store.update({ id, state: "issue_creating", patch: { last_error: "ambiguous" } });
@@ -378,9 +431,10 @@ export async function replyIssue(d: Deps, id: number): Promise<void> {
   if (!item || item.state !== "issue_created" || !item.issue_url) return;
   const thread_ts = threadOf(item);
   try {
-    // Slack may return the URL wrapped in <>, so those are stripped before the exact comparison.
-    const existing = (await d.slack.threadMessages({ channel: item.channel_id, thread_ts })).find((m) => m.user === d.botUserId && m.text?.replace(/[<>]/g, "") === `Filed: ${item.issue_url}`);
-    const ts = existing ? existing.ts : (await d.slack.postMessage({ channel: item.channel_id, thread_ts, text: `Filed: ${item.issue_url}` })).ts;
+    const ref = replyRefFor(item.channel_id, item.message_ts);
+    // Legacy: Slack may return the URL wrapped in <>, so those are stripped before the exact comparison.
+    const existing = await landedPost(d, item.channel_id, thread_ts, ref, (t) => t.replace(/[<>]/g, "") === `Filed: ${item.issue_url}`);
+    const ts = existing ? existing.ts : (await d.slack.postMessage({ channel: item.channel_id, thread_ts, ref, text: `Issue created: ${item.issue_url}` })).ts;
     d.store.transition({ id, from: "issue_created", to: "replied", patch: { reply_ts: ts } });
   } catch (e) {
     markFailure(d, id, "issue_created", failureKind(e), "reply");

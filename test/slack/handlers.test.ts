@@ -1,11 +1,12 @@
 import { describe, expect, it } from "vitest";
+import { DELAY_NOTICE } from "../../src/slack/text.js";
 import { buildIssueBody } from "../../src/github/index.js";
 import { loadRegistry } from "../../src/registry.js";
 import { persist, persistChecked, type Deps } from "../../src/slack/handlers.js";
 import { openStore } from "../../src/store/store.js";
 import { TriageFailed } from "../../src/triage/triage.js";
 import { tempDbPath } from "../store/helpers.js";
-import { APPROVER, APPROVER2, AUTHOR, BOT, CHANNEL, fakeGitHub, fakeLog, fakeSlack, msgBody, output, reactionBody } from "./fakes.js";
+import { fakeAssistant, APPROVER, APPROVER2, AUTHOR, BOT, CHANNEL, fakeGitHub, fakeLog, fakeSlack, msgBody, output, reactionBody } from "./fakes.js";
 
 const registry = loadRegistry("registry.json");
 const settings = { channels: [CHANNEL] };
@@ -16,7 +17,7 @@ function setup(o: { triage?: Deps["triage"]; github?: ReturnType<typeof fakeGitH
   const slack = o.slack ?? fakeSlack();
   const log = fakeLog();
   const triage = o.triage ?? (async () => output());
-  const deps: Deps = { store, slack, triage, github, registry, settings, botUserId: BOT, log, now: () => 1_000 };
+  const deps: Deps = { store, slack, triage, github, registry, settings, assistant: fakeAssistant(), botUserId: BOT, log, now: () => 1_000 };
   const run = async (body: unknown) => {
     const job = await persistChecked(deps, body); // the receiver's real entry point, so approvals go through the human check
     await job?.();
@@ -105,7 +106,7 @@ describe("triage and proposal", () => {
     expect(item.issue_body).toBe(buildIssueBody({ channel: CHANNEL, ts, original: "login is broken on the web", summary: "Users cannot log in on web." }));
     const post = s.slack.posts[0]!;
     expect(post).toMatchObject({ channel: CHANNEL, thread_ts: ts, ts: proposalTs });
-    expect(post.text).toContain("login is broken on the web");
+    expect(post.text).toContain("*Web login fails*"); // the original stays in the thread parent and the issue body, not repeated here
     expect(post.text).toContain("Users cannot log in on web.");
     expect(post.text).toContain("saksham-ancilar/shopsy-web");
     expect(s.github.calls).toHaveLength(0); // proposing never files anything
@@ -143,7 +144,7 @@ describe("triage and proposal", () => {
     const slow = setup({ triage: async () => { throw new TriageFailed("rate_limited"); } });
     await slow.run(msgBody());
     expect(slow.store.getByMessage(CHANNEL, "1700000000.000100")?.state).toBe("received");
-    expect(slow.slack.posts).toHaveLength(0);
+    expect(slow.slack.posts.map((p) => p.text)).toEqual([DELAY_NOTICE]); // only the one delay notice: no proposal, nothing filed
   });
 
   it.each([
@@ -274,7 +275,7 @@ describe("approval", () => {
     expect(s.store.getItem(id)?.state).toBe(state);
     expect(s.github.calls).toHaveLength(1);
     expect(s.slack.posts.every((p) => !p.text.includes("issues/"))).toBe(true);
-    if (outcome.kind === "rate_limited") expect(s.slack.posts.at(-1)!.text).toMatch(/rate limit/i); // definite not-created, worded as such
+    if (outcome.kind === "rate_limited") expect(s.slack.posts.at(-1)!.text).toMatch(/limiting requests/); // definite not-created, worded as such
   });
 });
 

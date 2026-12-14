@@ -238,3 +238,26 @@ describe("findByMarker (reconciliation listing, plan section 4)", () => {
     expect((await fake([me, "hang"], { timeoutMs: 20 }).gh.findByMarker(find)).complete).toBe(false);
   });
 });
+
+describe("issueCounts (read-only, for questions)", () => {
+  const repos = [{ owner: "saksham-ancilar", repo: "shopsy-web" }, { owner: "saksham-ancilar", repo: "shopsy-mobile" }];
+  const ok = { status: 200, body: { data: { r0: { open: { totalCount: 3 }, closed: { totalCount: 5 } }, r1: { open: { totalCount: 0 }, closed: { totalCount: 2 } } } } };
+
+  it("makes one GraphQL query (no mutation), with repos only as variables, and returns open and closed per repo", async () => {
+    const { gh, calls } = fake([ok]);
+    expect(await gh.issueCounts(repos)).toEqual([{ ...repos[0], open: 3, closed: 5 }, { ...repos[1], open: 0, closed: 2 }]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe("https://api.github.com/graphql");
+    expect(calls[0]!.body.query).toMatch(/^query\b/);
+    expect(calls[0]!.body.query).not.toMatch(/mutation|saksham|shopsy/i);
+    expect(calls[0]!.body.query).toContain("issues(states: OPEN)"); // issues only: pull requests are a separate connection
+    expect(calls[0]!.body.variables).toMatchObject({ o0: "saksham-ancilar", n0: "shopsy-web", o1: "saksham-ancilar", n1: "shopsy-mobile" });
+  });
+
+  it("throws on GraphQL errors, a missing repo or a non-integer count, so no number is ever made up", async () => {
+    await expect(fake([{ status: 200, body: { errors: [{ message: "nope" }] } }]).gh.issueCounts(repos)).rejects.toThrow();
+    await expect(fake([{ status: 200, body: { data: { r0: ok.body.data.r0, r1: null } } }]).gh.issueCounts(repos)).rejects.toThrow();
+    await expect(fake([{ status: 200, body: { data: { ...ok.body.data, r1: { open: { totalCount: "2" }, closed: { totalCount: 1 } } } } }]).gh.issueCounts(repos)).rejects.toThrow();
+    await expect(fake([{ status: 502, body: {} }]).gh.issueCounts(repos)).rejects.toThrow();
+  });
+});

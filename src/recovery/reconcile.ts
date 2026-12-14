@@ -66,7 +66,7 @@ async function park(d: Deps, id: number, reason: string): Promise<ReconcileResul
   try {
     await d.slack.postMessage({
       channel: item.channel_id, thread_ts: item.thread_ts ?? item.message_ts,
-      text: "I couldn't confirm whether GitHub created this issue, so a human needs to check the repo and resolve it. I won't retry on my own.",
+      text: "I couldn't confirm whether this issue was created on GitHub, so I've flagged it for a teammate to check. I won't retry on my own.",
     });
   } catch (e) {
     d.log.error({ reason: "slack_post_failed", itemId: id, err: String(e) });

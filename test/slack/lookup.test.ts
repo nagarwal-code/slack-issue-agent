@@ -129,3 +129,34 @@ describe("isPrivateChannel (conversations.info)", () => {
     expect(hits.n).toBe(1);
   });
 });
+
+describe("hidden refs travel as Slack message metadata", () => {
+  it("postMessage sends the ref as metadata, and threadMessages asks for metadata and reads only our event type back", async () => {
+    const bodies: string[] = [];
+    server = createServer((req, res) => {
+      let b = "";
+      req.on("data", (c) => (b += c));
+      req.on("end", () => {
+        bodies.push(`${req.url} ${decodeURIComponent(b)}`);
+        if (req.url?.includes("chat.postMessage")) return json(res, { ok: true, ts: "1.1" });
+        json(res, { ok: true, messages: [
+          { ts: "1.1", user: "UBOT", text: "hi", metadata: { event_type: "slack_agent_ref", event_payload: { ref: "slack-ref:C1:1.0" } } },
+          { ts: "1.2", user: "UBOT", text: "other", metadata: { event_type: "someone_else", event_payload: { ref: "slack-ref:C1:1.0" } } },
+          { ts: "1.3", user: "U2", text: "plain" },
+        ] });
+      });
+    });
+    await new Promise<void>((r) => server!.listen(0, "127.0.0.1", r));
+    const a = api(`http://127.0.0.1:${(server.address() as AddressInfo).port}/api/`);
+    await a.postMessage({ channel: "C1", thread_ts: "1.0", text: "hi", ref: "slack-ref:C1:1.0" });
+    const msgs = await a.threadMessages({ channel: "C1", thread_ts: "1.0" });
+    expect(bodies[0]).toContain('"event_type":"slack_agent_ref"');
+    expect(bodies[0]).toContain('"ref":"slack-ref:C1:1.0"');
+    expect(bodies[1]).toContain("include_all_metadata=true");
+    expect(msgs).toEqual([
+      { ts: "1.1", user: "UBOT", text: "hi", ref: "slack-ref:C1:1.0" },
+      { ts: "1.2", user: "UBOT", text: "other" },
+      { ts: "1.3", user: "U2", text: "plain" },
+    ]);
+  });
+});

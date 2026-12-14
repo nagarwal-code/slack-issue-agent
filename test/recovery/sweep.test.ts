@@ -292,7 +292,7 @@ describe("failure accounting (plan section 9)", () => {
 
   it("five counted failures park the item with a thread note", async () => {
     const err = Object.assign(new Error("x"), { data: { error: "channel_not_found" } });
-    const slack = fakeSlack({ failOn: (t) => t.includes("Proposed issue"), failError: err });
+    const slack = fakeSlack({ failOn: (t) => t.includes("Issue proposal"), failError: err });
     const w = world({ slack });
     const id = received(w);
     for (let i = 0; i < 6 && state(w, id) !== "needs_human"; i++) {

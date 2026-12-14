@@ -49,45 +49,56 @@ type Opts = {
   deadlineMs?: number;
 };
 
+type Call = { system: string; user: string; schema: Record<string, unknown>; name: string; maxTokens: number; truncated?: boolean };
+
+// One schema-constrained JSON completion. No tools, no loop: shared by triage and question answering, so both get the same
+// deadline, failure mapping and token logging. Returns the raw parsed JSON; callers validate it.
+export async function callJson(
+  { client, model = MODEL, effort = "low", onUsage, deadlineMs = DEADLINE_MS }: Omit<Opts, "registry">,
+  c: Call,
+): Promise<unknown> {
+  const t0 = Date.now();
+  let res;
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), deadlineMs);
+  try {
+    // Race the abort too: the SDK's retry-after sleep does not observe the signal.
+    const expired = new Promise<never>((_, reject) => ctl.signal.addEventListener("abort", () => reject(DEADLINE), { once: true }));
+    res = await Promise.race([expired, client.chat.completions.create({
+      model,
+      max_completion_tokens: c.maxTokens, // reasoning tokens count against this
+      reasoning_effort: effort,
+      include_reasoning: false,
+      messages: [{ role: "system", content: c.system }, { role: "user", content: c.user }],
+      response_format: { type: "json_schema", json_schema: { name: c.name, strict: true, schema: c.schema } },
+    }, { signal: ctl.signal })]);
+  } catch (e) {
+    // Our own deadline (or the abort it triggers in the SDK) is a timeout; any other error keeps its own mapping.
+    throw e === DEADLINE || (ctl.signal.aborted && e instanceof Groq.APIUserAbortError) ? new TriageFailed("timeout", { cause: e }) : failure(e);
+  } finally {
+    clearTimeout(timer);
+  }
+  const usage = {
+    inputTokens: res.usage?.prompt_tokens ?? 0, outputTokens: res.usage?.completion_tokens ?? 0,
+    latencyMs: Date.now() - t0, truncated: c.truncated ?? false,
+  };
+  logger.debug({ model, call: c.name, ...usage }, "model call");
+  onUsage?.(usage);
+  const choice = res.choices[0];
+  if (choice?.finish_reason === "length") throw new TriageFailed("max_tokens");
+  try {
+    return JSON.parse(choice?.message.content ?? "");
+  } catch (e) {
+    throw new TriageFailed("bad_json", { cause: e });
+  }
+}
+
 // Pure function: no tools, no loop. Returns the raw parsed JSON; callers run validateTriage on it.
-export function createTriager({ client, registry, model = MODEL, effort = "low", onUsage, deadlineMs = DEADLINE_MS }: Opts): Triager {
+export function createTriager({ registry, ...opts }: Opts): Triager {
   const system = buildSystemPrompt(registry);
   const schema = outputJsonSchema(Object.keys(registry));
   return async (input) => {
     const turn = buildUserTurn(input);
-    const t0 = Date.now();
-    let res;
-    const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), deadlineMs);
-    try {
-      // Race the abort too: the SDK's retry-after sleep does not observe the signal.
-      const expired = new Promise<never>((_, reject) => ctl.signal.addEventListener("abort", () => reject(DEADLINE), { once: true }));
-      res = await Promise.race([expired, client.chat.completions.create({
-        model,
-        max_completion_tokens: 2000, // reasoning tokens count against this
-        reasoning_effort: effort,
-        include_reasoning: false,
-        messages: [{ role: "system", content: system }, { role: "user", content: turn.content }],
-        response_format: { type: "json_schema", json_schema: { name: "triage", strict: true, schema } },
-      }, { signal: ctl.signal })]);
-    } catch (e) {
-      // Our own deadline (or the abort it triggers in the SDK) is a timeout; any other error keeps its own mapping.
-      throw e === DEADLINE || (ctl.signal.aborted && e instanceof Groq.APIUserAbortError) ? new TriageFailed("timeout", { cause: e }) : failure(e);
-    } finally {
-      clearTimeout(timer);
-    }
-    const usage = {
-      inputTokens: res.usage?.prompt_tokens ?? 0, outputTokens: res.usage?.completion_tokens ?? 0,
-      latencyMs: Date.now() - t0, truncated: turn.truncated,
-    };
-    logger.debug({ model, ...usage }, "triage call");
-    onUsage?.(usage);
-    const choice = res.choices[0];
-    if (choice?.finish_reason === "length") throw new TriageFailed("max_tokens");
-    try {
-      return JSON.parse(choice?.message.content ?? "");
-    } catch (e) {
-      throw new TriageFailed("bad_json", { cause: e });
-    }
+    return callJson(opts, { system, user: turn.content, schema, name: "triage", maxTokens: 2000, truncated: turn.truncated });
   };
 }

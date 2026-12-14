@@ -24,7 +24,8 @@ const norm = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim();
 export function validateFreshTriage(raw: unknown, registryKeys: readonly string[], input: TriageInput): Validated {
   const v = validateTriage(raw, registryKeys);
   if (!v.ok || v.output.decision !== "actionable" || grounded(raw, input)) return v;
-  return { ok: true, output: { ...v.output, decision: "needs_info", kind: null, project: null } };
+  const missing = v.output.missing.includes("project") ? v.output.missing : ["project" as const, ...v.output.missing];
+  return { ok: true, output: { ...v.output, decision: "needs_info", kind: null, project: null, missing } };
 }
 
 function grounded(raw: unknown, input: TriageInput): boolean {

@@ -143,7 +143,7 @@ Supersedes earlier wording where they differ.
 ### Thread replies
 Decided by the state of the thread's root item:
 - Under `proposed`, `approved`, `issue_creating`, `issue_created`, `replied`, `ignored` or `needs_human`, the reply is dropped with logged reason `reply_in_known_thread`. Nothing is posted.
-- Under `needs_info`, a reply from the original author re-runs triage once with the root message plus that reply. A reply from anyone else is dropped.
+- Under `needs_info`, each reply from the original author re-runs triage with the root message plus all their replies so far (up to 10). Triage names what is still `missing` (project, problem, expected, steps), and the bot asks for exactly that: at most 2 questions, then a closing note that lists what is missing and asks for a new message. After the closing note, replies are dropped. A reply that lands while a re-triage is running wins: the stale result loses its CAS on `followup_count`. A reply from anyone else is dropped. (Changed from one question and one reply, which could leave a thread silent.)
 
 A dropped reply increments a `reply_in_known_thread` counter, including replies in `ignored` threads. Thread notes and gated comments are deferred; revisit with eval and observed data.
 

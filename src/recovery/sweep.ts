@@ -102,7 +102,7 @@ function account(d: Deps, id: number, state: Accounted, now: number, random: () 
     if (reason) {
       if (d.store.transition({ id, from: state, to: "needs_human", patch: { attempts, outages, last_error: reason } }) === "applied") {
         d.log.error({ reason: "needs_human", itemId: id, why: reason });
-        void note(d, item, "I couldn't process this message after repeated problems, so a human needs to look.");
+        void note(d, item, "I wasn't able to process this message after several attempts, so I've flagged it for a teammate to review.");
       }
       return;
     }

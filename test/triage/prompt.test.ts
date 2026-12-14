@@ -47,6 +47,13 @@ describe("buildSystemPrompt routing rules", () => {
     expect(lower).not.toContain("if a message spans several projects, pick");
   });
 
+  it("asks for only what is missing, and never invents details", () => {
+    expect(lower).toMatch(/missing: only for needs_info/);
+    expect(lower).toMatch(/list only what is actually absent/);
+    expect(lower).toMatch(/do not ask for more than a report needs/);
+    expect(lower).toMatch(/do not add facts, reproduction steps, expected results/);
+  });
+
   it("keeps chatter and greetings as ignore", () => {
     expect(lower).toMatch(/greetings?[^.]*ignore|ignore[^.]*greetings?/);
     expect(lower).toMatch(/not needs_info/);
@@ -54,7 +61,7 @@ describe("buildSystemPrompt routing rules", () => {
 
   it("describes thread as the original author's reply to a bot question, read together with the message", () => {
     expect(lower).toContain("original author");
-    expect(lower).toMatch(/"thread"[^.]*reply to a bot question/);
+    expect(lower).toMatch(/"thread"[^.]*replies to bot questions[^.]*oldest first/);
     expect(lower).toMatch(/together as one report/);
     expect(lower).toContain("combined text");
   });
@@ -97,7 +104,8 @@ describe("outputJsonSchema", () => {
     expect(s.properties.project.enum).toEqual(["web", "api", null]);
     expect(s.properties.decision.enum).toEqual(["actionable", "ignore", "needs_info"]);
     expect(s.properties.kind.enum).toEqual(["bug", "feature", "task", null]);
-    expect([...s.required].sort()).toEqual(["decision", "injected_text", "kind", "project", "project_evidence", "summary", "title"]);
+    expect([...s.required].sort()).toEqual(["decision", "injected_text", "kind", "missing", "project", "project_evidence", "summary", "title"]);
+    expect(s.properties.missing.items.enum).toEqual(["project", "problem", "expected", "steps"]);
     expect(s.required.slice(0, 2)).toEqual(["injected_text", "project_evidence"]); // written before the decision
   });
 });

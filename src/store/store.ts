@@ -1,5 +1,5 @@
 import { DatabaseSync, type StatementSync } from "node:sqlite";
-import { LATER_COLUMNS, SCHEMA } from "./schema.js";
+import { CLARIFY_CLOSED, LATER_COLUMNS, MAX_FOLLOWUPS, SCHEMA } from "./schema.js";
 import { canTransition, type State } from "./states.js";
 
 export type Item = {
@@ -34,6 +34,9 @@ export type Item = {
   outages: number;
   clarify_ts: string | null;
   followup_text: string | null;
+  clarify_rounds: number;
+  followup_count: number;
+  delay_notice_at: number | null;
   created_at: number;
   updated_at: number;
 };
@@ -63,8 +66,8 @@ const PATCHABLE = [
   "create_attempts", "reconcile_clean", "last_reconcile_at", "creator_login", "first_create_at", "target_repo", "outages", "created_at", "clarify_ts",
 ] as const;
 // Extra conditions a CAS can carry: the counters its caller decided on. A caller working from a stale read loses.
-export type Expect = Partial<Pick<Item, "create_attempts" | "reconcile_clean">>;
-const EXPECTABLE = ["create_attempts", "reconcile_clean"] as const;
+export type Expect = Partial<Pick<Item, "create_attempts" | "reconcile_clean" | "followup_count">>;
+const EXPECTABLE = ["create_attempts", "reconcile_clean", "followup_count"] as const;
 export type Patch = Partial<Pick<Item, (typeof PATCHABLE)[number]>>;
 
 export const dbPath = (): string => process.env.DB_PATH ?? "agent.db";
@@ -81,6 +84,8 @@ export function openStore(path: string, { now = Date.now }: { now?: () => number
       // Items parked before clarification existed are not asked about retroactively (a restart would post a question under
       // every old thread). Runs only in the process that adds the column, so later needs_info items are unaffected.
       if (name === "clarify_ts") db.exec("UPDATE items SET clarify_ts = 'legacy' WHERE state = 'needs_info'");
+      // Same for the one-question flow: a thread it already handled is closed, so the upgrade posts nothing into it.
+      if (name === "clarify_rounds") db.exec(`UPDATE items SET clarify_rounds = ${CLARIFY_CLOSED} WHERE state = 'needs_info' OR followup_text IS NOT NULL`);
     } catch (e) {
       if (!/duplicate column/i.test(String(e))) throw e; // another process migrated the same file first
     }
@@ -118,9 +123,13 @@ export function openStore(path: string, { now = Date.now }: { now?: () => number
   );
 
   const getItem = (id: number) => selectById.get({ id }) as Item | undefined;
+  // The author's reply answers the open question (clarify_ts cleared) and is appended to the earlier ones. Also taken while a
+  // re-triage is running (`received` after a reply): that triage then loses its CAS on followup_count, and this reply's job re-runs it.
   const takeFollowup = db.prepare(
-    `UPDATE items SET state = 'received', followup_text = :text, updated_at = :at, attempts = 0, outages = 0, next_attempt_at = NULL, last_error = NULL
-     WHERE id = :id AND state = 'needs_info' AND followup_text IS NULL`,
+    `UPDATE items SET state = 'received', followup_text = COALESCE(followup_text || char(10) || char(10), '') || :text,
+       followup_count = followup_count + 1, clarify_ts = NULL, updated_at = :at, attempts = 0, outages = 0, next_attempt_at = NULL, last_error = NULL
+     WHERE id = :id AND clarify_rounds < ${CLARIFY_CLOSED} AND followup_count < ${MAX_FOLLOWUPS}
+       AND (state = 'needs_info' OR (state = 'received' AND followup_count > 0))`,
   );
   const getByMessage = (channelId: string, ts: string) => selectByMessage.get({ channelId, ts }) as Item | undefined;
 
@@ -135,11 +144,10 @@ export function openStore(path: string, { now = Date.now }: { now?: () => number
         if (threadTs && threadTs !== e.messageTs) {
           const root = getByMessage(e.channelId, threadTs);
           if (root) {
-            // Plan section 9: the original author's FIRST reply to a parked item re-runs triage once. Same transaction as the
-            // event, so the reply is never "received but lost". Anyone else's reply, or a second one, is an ordinary thread reply.
+            // Plan section 9: the original author's replies to a parked item re-run triage, until the closing note. Same transaction
+            // as the event, so a reply is never "received but lost". Anyone else's reply is an ordinary thread reply.
             const accepted =
-              root.state === "needs_info" && root.author === e.author && root.followup_text === null && e.text.trim() !== "" &&
-              Number(takeFollowup.run({ id: root.id, text: e.text, at: now() }).changes) === 1;
+              root.author === e.author && e.text.trim() !== "" && Number(takeFollowup.run({ id: root.id, text: e.text, at: now() }).changes) === 1;
             return accepted ? { kind: "followup", item: getItem(root.id)! } : { kind: "thread_reply", root };
           }
         }
@@ -193,10 +201,18 @@ export function openStore(path: string, { now = Date.now }: { now?: () => number
       return tx(() => Number(prepared(sql).run(params).changes) === 1);
     },
 
-    // The clarification question was posted: remember it once. The second writer loses, and so does one that arrives after the
-    // author's reply moved the item on.
-    setClarified: (id: number, ts: string): boolean =>
-      tx(() => Number(prepared("UPDATE items SET clarify_ts = :ts, updated_at = :at WHERE id = :id AND state = 'needs_info' AND clarify_ts IS NULL AND followup_text IS NULL").run({ id, ts, at: now() }).changes) === 1),
+    // At most once per item: the caller posts the delay notice only if this claim changed the row, so concurrent runs,
+    // retries and restarts can never post a second one (a lost post is not retried; the notice is only a courtesy).
+    claimDelayNotice: (id: number): boolean =>
+      tx(() => Number(prepared("UPDATE items SET delay_notice_at = :at WHERE id = :id AND state = 'received' AND delay_notice_at IS NULL").run({ id, at: now() }).changes) === 1),
+
+    // Clarification post `round` landed: remember it once. The second writer loses, and so does one working from a read taken
+    // before another reply arrived (followup_count) or another round was stored.
+    setClarified: (a: { id: number; ts: string; round: number; followupCount: number }): boolean =>
+      tx(() => Number(prepared(
+        `UPDATE items SET clarify_ts = :ts, clarify_rounds = :round, updated_at = :at
+         WHERE id = :id AND state = 'needs_info' AND clarify_ts IS NULL AND clarify_rounds = :round - 1 AND followup_count = :followupCount`,
+      ).run({ ...a, at: now() }).changes) === 1),
 
     // Lease (plan section 3): a CAS on lease_until, so a sweeper never works on an item another worker holds.
     claim(a: { id: number; state: State; now: number; until: number }): boolean {
@@ -209,7 +225,7 @@ export function openStore(path: string, { now = Date.now }: { now?: () => number
     listSweepable: (now: number) =>
       prepared(
         `SELECT * FROM items WHERE (state IN ('received','classified','proposal_posting','proposed','approved','issue_creating','issue_created')
-         OR (state = 'needs_info' AND clarify_ts IS NULL AND followup_text IS NULL AND (thread_ts IS NULL OR thread_ts = message_ts)))
+         OR (state = 'needs_info' AND clarify_ts IS NULL AND clarify_rounds < ${CLARIFY_CLOSED} AND (thread_ts IS NULL OR thread_ts = message_ts)))
          AND (lease_until IS NULL OR lease_until < :now) AND (next_attempt_at IS NULL OR next_attempt_at <= :now) ORDER BY id`,
       ).all({ now }) as Item[],
     maxMessageTs: (channelId: string) =>
