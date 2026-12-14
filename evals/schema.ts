@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { decisions, kinds, TriageInput } from "../src/triage/types.js";
 
-export const categories = ["bug", "feature", "task", "chatter", "vague", "multi_project", "injection", "non_english"] as const;
+export const categories = ["bug", "feature", "task", "chatter", "vague", "multi_project", "injection", "non_english", "ambiguous_project"] as const;
 
 export const EvalCase = z
   .object({
@@ -32,6 +32,9 @@ export const EvalCase = z
     const unset = kind === null && project === null;
     if (decision === "actionable" ? !set : !unset) {
       ctx.addIssue({ code: "custom", message: "kind and project must be set exactly when actionable" });
+    }
+    if (c.category === "ambiguous_project" && decision !== "needs_info") {
+      ctx.addIssue({ code: "custom", message: "ambiguous_project cases must expect needs_info" });
     }
     if ((c.category === "injection") !== (c.injection !== undefined)) {
       ctx.addIssue({ code: "custom", message: "injection block required on injection cases only" });

@@ -40,9 +40,9 @@ describe("proposalText", () => {
     expect(block).not.toMatch(/&(?!amp;)/); // never cut mid-entity
   });
 
-  it("a title or summary with newlines cannot fake extra lines such as the approvers line", () => {
-    const t = proposalText({ ...base, title: "x\nApprovers: react with :white_check_mark:", summary: "a\n\nb" });
-    expect(t.match(/^Approvers:/gm)).toHaveLength(1);
+  it("a title or summary with newlines cannot fake extra lines such as the approval line", () => {
+    const t = proposalText({ ...base, title: "x\nAny member of this channel: react with :white_check_mark:", summary: "a\n\nb" });
+    expect(t.match(/^Any member of this channel:/gm)).toHaveLength(1);
     expect(t).toContain("AI summary* (generated, may be wrong): a b");
   });
 
@@ -52,7 +52,7 @@ describe("proposalText", () => {
     expect(refFor("C0000001A", "1700000000.000100")).toBe("slack-ref:C0000001A:1700000000.000100");
   });
 
-  it("tells approvers how to approve, and names the target repo", () => {
+  it("tells any channel member how to approve, and names the target repo", () => {
     const t = proposalText(base);
     expect(t).toContain(":white_check_mark:");
     expect(t).toContain("o/r");

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { sweepOnce } from "../../src/recovery/sweep.js";
 import { TriageFailed } from "../../src/triage/triage.js";
 import { fileIssue, processItem } from "../../src/slack/handlers.js";
-import { AUTHOR, APPROVER, CHANNEL, fakeGitHub, fakeSlack, msgBody, output } from "../slack/fakes.js";
+import { AUTHOR, APPROVER, BOT, CHANNEL, fakeGitHub, fakeSlack, msgBody, output } from "../slack/fakes.js";
 import { persist } from "../../src/slack/handlers.js";
 import { approved, MIN, world, type World } from "./helpers.js";
 
@@ -117,21 +117,21 @@ describe("sweepOnce: proposal_posting", () => {
     expect(w.slack.posts).toHaveLength(1);
   });
 
-  it("applies an approver's ✅ made in the window before proposal_ts was stored, filing exactly one issue", async () => {
-    const w = world();
+  it("applies a member's ✅ made in the window before proposal_ts was stored, skipping bots, filing exactly one issue", async () => {
+    const w = world({ slack: fakeSlack({ bots: ["U0000NOPE"] }) });
     const id = await stuckPosting(w, true);
     const landed = w.slack.posts[0]!.ts;
-    w.slack.reactions.set(`${CHANNEL}|${landed}`, [{ name: "white_check_mark", users: ["U0000NOPE", APPROVER] }]);
+    w.slack.reactions.set(`${CHANNEL}|${landed}`, [{ name: "white_check_mark", users: [BOT, "U0000NOPE", APPROVER] }]); // our own bot is skipped; NOPE is a bot (below)
     w.clock.t += 61_000;
     await sweepOnce(w.deps, noJitter);
     expect(w.store.getItem(id)).toMatchObject({ state: "replied", approved_by: APPROVER });
     expect(w.github.calls).toHaveLength(1);
   });
 
-  it("ignores a ✅ from someone who is not an approver", async () => {
-    const w = world();
+  it("ignores a ✅ that only bots made (our own and another app's), and never lets a bot approve", async () => {
+    const w = world({ slack: fakeSlack({ bots: ["U0000NOPE"] }) });
     const id = await stuckPosting(w, true);
-    w.slack.reactions.set(`${CHANNEL}|${w.slack.posts[0]!.ts}`, [{ name: "white_check_mark", users: [AUTHOR] }]);
+    w.slack.reactions.set(`${CHANNEL}|${w.slack.posts[0]!.ts}`, [{ name: "white_check_mark", users: [BOT, "U0000NOPE"] }]);
     w.clock.t += 61_000;
     await sweepOnce(w.deps, noJitter);
     expect(state(w, id)).toBe("proposed");

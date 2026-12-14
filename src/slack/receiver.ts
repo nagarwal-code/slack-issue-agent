@@ -16,7 +16,7 @@ export class PersistFirstReceiver implements Receiver {
   private jobs = new Set<Promise<void>>();
   private stopping = false;
 
-  constructor(private o: { client: SocketClient; persist: (body: unknown) => Job | undefined; log: Log }) {
+  constructor(private o: { client: SocketClient; persist: (body: unknown) => Job | undefined | Promise<Job | undefined>; log: Log }) {
     o.client.on("slack_event", (e) => void this.handle(e));
   }
 
@@ -26,7 +26,7 @@ export class PersistFirstReceiver implements Receiver {
     let job: Job | undefined;
     if (type === "events_api") {
       try {
-        job = this.o.persist(body);
+        job = await this.o.persist(body);
       } catch (err) {
         return void log.error({ reason: "persist_failed", err: String(err) }); // no ack: Slack redelivers
       }

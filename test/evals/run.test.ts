@@ -15,6 +15,30 @@ describe("runEval", () => {
     expect(r.gate.pass).toBe(true);
   });
 
+  it("oracle passes the gate on the holdout too, with a guess rate of 0", async () => {
+    const hold = loadSplit("holdout");
+    const r = await runEval({ split: "holdout", triager: oracle(hold) });
+    expect(r.gate.pass).toBe(true);
+    expect(r.report.ambiguous.total).toBeGreaterThan(0);
+    expect(r.summary.guessRate).toBe(0);
+  });
+
+  it.each(["dev", "holdout"] as const)("naive triager guesses a project on every %s ambiguous case and fails the gate on guess rate", async (split) => {
+    const r = await runEval({ split, triager: naive });
+    expect(r.report.ambiguous.guessRate).toBe(1);
+    expect(r.gate.failures.join()).toMatch(/guess rate/);
+    expect(r.gate.pass).toBe(false);
+  });
+
+  it("an infrastructure-failed ambiguous case is left unscored, not counted as a guess or an abstention", async () => {
+    const amb = dev.find((c) => c.category === "ambiguous_project")!;
+    const ok = oracle(dev);
+    const r = await runEval({ split: "dev", triager: async (i) => { if (i.text === amb.input.text && i.threadText === amb.input.threadText) throw new TriageFailed("timeout"); return ok(i); } });
+    expect(r.report.ambiguous.total).toBe(dev.filter((c) => c.category === "ambiguous_project").length - 1);
+    expect(r.report.ambiguous.guessRate).toBe(0);
+    expect(r.gate.pass).toBe(false); // incomplete run
+  });
+
   it("naive triager is measurably worse and fails the gate", async () => {
     const r = await runEval({ split: "dev", triager: naive });
     expect(r.report.binary.f1).toBeLessThan(1);

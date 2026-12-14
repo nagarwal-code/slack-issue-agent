@@ -67,4 +67,6 @@ export const LATER_COLUMNS: [string, string][] = [
   ["first_create_at", "INTEGER"],
   ["target_repo", "TEXT"],
   ["outages", "INTEGER NOT NULL DEFAULT 0"],
+  ["clarify_ts", "TEXT"], // ts of the bot's one clarification question for a needs_info item
+  ["followup_text", "TEXT"], // the original author's one reply that re-runs triage
 ];

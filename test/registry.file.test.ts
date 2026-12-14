@@ -21,4 +21,16 @@ describe("checked-in registry.json", () => {
     const r = loadRegistry(new URL("../registry.json", import.meta.url).pathname);
     expect(Object.keys(r).sort()).toEqual(["backend", "mobile", "web"]);
   });
+
+  it("describes shared terms symmetrically so generic words do not bias towards one project", () => {
+    const d = registryDescriptions(loadRegistry(new URL("../registry.json", import.meta.url).pathname));
+    for (const k of ["mobile", "web"]) {
+      expect(d[k]).toMatch(/login/i);
+      expect(d[k]).toMatch(/checkout/i);
+    }
+    expect(d.mobile).toMatch(/iOS/);
+    expect(d.mobile).toMatch(/Android/);
+    expect(d.web).toMatch(/browser/i);
+    for (const w of ["HTTP API", "token", "orders", "payments", "data services"]) expect(d.backend).toContain(w);
+  });
 });

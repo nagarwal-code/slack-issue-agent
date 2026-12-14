@@ -32,6 +32,8 @@ export type Item = {
   first_create_at: number | null;
   target_repo: string | null;
   outages: number;
+  clarify_ts: string | null;
+  followup_text: string | null;
   created_at: number;
   updated_at: number;
 };
@@ -41,19 +43,24 @@ export type AuditRow = { id: number; item_id: number; actor: string; action: str
 export type EventMeta = { eventId: string; teamId: string; type: string };
 export type MessageEvent = EventMeta & { channelId: string; messageTs: string; threadTs?: string; author: string; text: string };
 
-export type TransitionResult = "applied" | "event_seen" | "cas_lost";
+export type TransitionResult = "applied" | "event_seen" | "cas_lost" | "rate_limited";
+// A per-user cap on creations, checked inside the transition's own transaction. A slot is held by every item of that approver
+// that started creating since `since` and could have produced an issue: in flight, created, replied, or parked after starting
+// (an ambiguous create may exist). A definite GitHub refusal (`failed`) frees its slot.
+export type Quota = { user: string | null; max: number; since: number };
 
 export type IngestResult =
   | { kind: "new"; item: Item }
   | { kind: "duplicate_event" }
   | { kind: "duplicate_message" }
-  | { kind: "thread_reply"; root: Item };
+  | { kind: "thread_reply"; root: Item }
+  | { kind: "followup"; item: Item }; // the original author's reply to a needs_info item: the root is back in `received`
 
 // The only columns a transition may write besides `state`. Fixed here, so a column name never comes from a caller's data.
 const PATCHABLE = [
   "triage_json", "project", "kind", "issue_title", "issue_body", "proposal_ts", "approved_by", "creating_started_at",
   "issue_number", "issue_url", "reply_ts", "attempts", "last_error", "next_attempt_at", "lease_until",
-  "create_attempts", "reconcile_clean", "last_reconcile_at", "creator_login", "first_create_at", "target_repo", "outages", "created_at",
+  "create_attempts", "reconcile_clean", "last_reconcile_at", "creator_login", "first_create_at", "target_repo", "outages", "created_at", "clarify_ts",
 ] as const;
 // Extra conditions a CAS can carry: the counters its caller decided on. A caller working from a stale read loses.
 export type Expect = Partial<Pick<Item, "create_attempts" | "reconcile_clean">>;
@@ -71,6 +78,9 @@ export function openStore(path: string, { now = Date.now }: { now?: () => number
     if (have.has(name)) continue;
     try {
       db.exec(`ALTER TABLE items ADD COLUMN ${name} ${type}`); // names are fixed constants
+      // Items parked before clarification existed are not asked about retroactively (a restart would post a question under
+      // every old thread). Runs only in the process that adds the column, so later needs_info items are unaffected.
+      if (name === "clarify_ts") db.exec("UPDATE items SET clarify_ts = 'legacy' WHERE state = 'needs_info'");
     } catch (e) {
       if (!/duplicate column/i.test(String(e))) throw e; // another process migrated the same file first
     }
@@ -108,6 +118,10 @@ export function openStore(path: string, { now = Date.now }: { now?: () => number
   );
 
   const getItem = (id: number) => selectById.get({ id }) as Item | undefined;
+  const takeFollowup = db.prepare(
+    `UPDATE items SET state = 'received', followup_text = :text, updated_at = :at, attempts = 0, outages = 0, next_attempt_at = NULL, last_error = NULL
+     WHERE id = :id AND state = 'needs_info' AND followup_text IS NULL`,
+  );
   const getByMessage = (channelId: string, ts: string) => selectByMessage.get({ channelId, ts }) as Item | undefined;
 
   return {
@@ -120,7 +134,14 @@ export function openStore(path: string, { now = Date.now }: { now?: () => number
         const threadTs = e.threadTs || undefined; // Slack never sends "", but an empty string must not look like a thread
         if (threadTs && threadTs !== e.messageTs) {
           const root = getByMessage(e.channelId, threadTs);
-          if (root) return { kind: "thread_reply", root };
+          if (root) {
+            // Plan section 9: the original author's FIRST reply to a parked item re-runs triage once. Same transaction as the
+            // event, so the reply is never "received but lost". Anyone else's reply, or a second one, is an ordinary thread reply.
+            const accepted =
+              root.state === "needs_info" && root.author === e.author && root.followup_text === null && e.text.trim() !== "" &&
+              Number(takeFollowup.run({ id: root.id, text: e.text, at: now() }).changes) === 1;
+            return accepted ? { kind: "followup", item: getItem(root.id)! } : { kind: "thread_reply", root };
+          }
         }
         const res = insertItem.run({ channelId: e.channelId, messageTs: e.messageTs, threadTs: threadTs ?? null, author: e.author, text: e.text, at: now() });
         if (Number(res.changes) === 0) return { kind: "duplicate_message" };
@@ -136,7 +157,7 @@ export function openStore(path: string, { now = Date.now }: { now?: () => number
     // A lost CAS still leaves the event recorded (it was received and handled, as "nothing to do"); only a new
     // event can win, so a redelivery never applies twice. Callers check authorisation BEFORE passing an event.
     // "applied" is the only result that licenses the caller's next step. A thrown error (SQLITE_BUSY) means not applied.
-    transition(a: { id: number; from: State; to: State; patch?: Patch; event?: EventMeta; expect?: Expect }): TransitionResult {
+    transition(a: { id: number; from: State; to: State; patch?: Patch; event?: EventMeta; expect?: Expect; quota?: Quota }): TransitionResult {
       if (!canTransition(a.from, a.to)) throw new Error(`illegal transition ${a.from} -> ${a.to}`);
       if (a.from === "needs_human") throw new Error("needs_human is left only through store.resolve (the operator command)");
       const cols = PATCHABLE.filter((c) => a.patch?.[c] !== undefined);
@@ -146,6 +167,14 @@ export function openStore(path: string, { now = Date.now }: { now?: () => number
       const sql = `UPDATE items SET state = :to, updated_at = :at${cols.map((c) => `, ${c} = :${c}`).join("")}${reset.map((c) => `, ${c} = ${c === "attempts" || c === "outages" ? "0" : "NULL"}`).join("")} WHERE id = :id AND state = :from${exp.map((c) => ` AND ${c} = :x_${c}`).join("")}`;
       return tx(() => {
         if (a.event && !recordInTx(a.event)) return "event_seen";
+        // Count and write in ONE BEGIN IMMEDIATE transaction: two connections (or processes) cannot both see room for the last slot.
+        if (a.quota) {
+          const held = prepared(
+            `SELECT COUNT(*) AS n FROM items WHERE approved_by IS :user AND id != :id AND first_create_at > :since
+             AND state IN ('issue_creating','issue_created','replied','needs_human')`,
+          ).get({ user: a.quota.user, id: a.id, since: a.quota.since }) as { n: number };
+          if (held.n >= a.quota.max) return "rate_limited";
+        }
         const params: Record<string, string | number | null> = { to: a.to, at: now(), id: a.id, from: a.from };
         for (const c of cols) params[c] = a.patch![c] as string | number | null;
         for (const c of exp) params[`x_${c}`] = a.expect![c]!;
@@ -164,6 +193,11 @@ export function openStore(path: string, { now = Date.now }: { now?: () => number
       return tx(() => Number(prepared(sql).run(params).changes) === 1);
     },
 
+    // The clarification question was posted: remember it once. The second writer loses, and so does one that arrives after the
+    // author's reply moved the item on.
+    setClarified: (id: number, ts: string): boolean =>
+      tx(() => Number(prepared("UPDATE items SET clarify_ts = :ts, updated_at = :at WHERE id = :id AND state = 'needs_info' AND clarify_ts IS NULL AND followup_text IS NULL").run({ id, ts, at: now() }).changes) === 1),
+
     // Lease (plan section 3): a CAS on lease_until, so a sweeper never works on an item another worker holds.
     claim(a: { id: number; state: State; now: number; until: number }): boolean {
       const res = prepared("UPDATE items SET lease_until = :until WHERE id = :id AND state = :state AND (lease_until IS NULL OR lease_until < :now)").run(a);
@@ -174,7 +208,8 @@ export function openStore(path: string, { now = Date.now }: { now?: () => number
     // Items a sweeper may look at: live states, due, and not leased.
     listSweepable: (now: number) =>
       prepared(
-        `SELECT * FROM items WHERE state IN ('received','classified','proposal_posting','proposed','approved','issue_creating','issue_created')
+        `SELECT * FROM items WHERE (state IN ('received','classified','proposal_posting','proposed','approved','issue_creating','issue_created')
+         OR (state = 'needs_info' AND clarify_ts IS NULL AND followup_text IS NULL AND (thread_ts IS NULL OR thread_ts = message_ts)))
          AND (lease_until IS NULL OR lease_until < :now) AND (next_attempt_at IS NULL OR next_attempt_at <= :now) ORDER BY id`,
       ).all({ now }) as Item[],
     maxMessageTs: (channelId: string) =>

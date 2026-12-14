@@ -9,13 +9,15 @@ import { SWEEP_INTERVAL_MS } from "./recovery/config.js";
 import { startSweeper } from "./recovery/loop.js";
 import { sweepOnce } from "./recovery/sweep.js";
 import { loadRegistry, registryDescriptions } from "./registry.js";
-import { slackApiFrom } from "./slack/api.js";
-import { persist, type Deps } from "./slack/handlers.js";
+import { newLookupClient, slackApiFrom } from "./slack/api.js";
+import { assertPrivateChannels } from "./slack/privacy.js";
+import { persistChecked, type Deps } from "./slack/handlers.js";
 import { PersistFirstReceiver } from "./slack/receiver.js";
 import { loadSettings } from "./slack/settings.js";
 import { dbPath, openStore } from "./store/store.js";
 import { createTriager, newClient } from "./triage/triage.js";
 
+const STARTUP_LOOKUP_MS = 10_000;
 const CATCHUP_MAX = 1000; // messages per channel fed at startup; more is logged as dropped
 
 async function main() {
@@ -39,17 +41,29 @@ async function main() {
   let deps: Deps;
   const receiver = new PersistFirstReceiver({
     client: new SocketModeClient({ appToken: config.slackAppToken }),
-    persist: (body) => persist(deps, body),
+    persist: (body) => persistChecked(deps, body),
     log: logger,
   });
   const app = new App({ token: config.slackBotToken, receiver });
   const { user_id: botUserId } = await app.client.auth.test();
   if (!botUserId) throw new Error("auth.test returned no user_id");
-  if (settings.approvers.includes(botUserId)) throw new Error("the bot's own user id is listed in approvers");
+
+  const slack = slackApiFrom(app.client, newLookupClient(config.slackBotToken));
+  // Any member can approve, which is only safe in a private channel: refuse to start unless Slack confirms every one is.
+  // Its own, longer timeout: the 1.5 s one protects the ack path, and one slow answer here would otherwise refuse a good start.
+  try {
+    await assertPrivateChannels(slackApiFrom(app.client, newLookupClient(config.slackBotToken, { timeout: STARTUP_LOOKUP_MS })), settings.channels);
+  } catch (e) {
+    console.error((e as Error).message); // readable lines, not one escaped JSON string; names channels and ids only, never a token
+    store.close();
+    lock.release();
+    process.exit(1);
+  }
 
   deps = {
     store, registry, settings, botUserId, log: logger,
-    slack: slackApiFrom(app.client),
+    slack,
+    recheck: new Set<number>(),
     triage: createTriager({ client: newClient(), registry: registryDescriptions(registry) }),
     github: createGitHub({ token: config.githubToken }),
   };
@@ -82,7 +96,7 @@ async function main() {
   const caught = await catchUp(deps, { max: CATCHUP_MAX });
   await sweepOnce(deps, { startupBefore });
   sweeper = startSweeper((stopped) => sweepOnce(deps, { stopped }), SWEEP_INTERVAL_MS, logger);
-  logger.info({ channels: settings.channels.length, approvers: settings.approvers.length, caughtUp: caught.fed }, "slack agent running");
+  logger.info({ channels: settings.channels.length, caughtUp: caught.fed }, "slack agent running");
 }
 
 main().catch((e) => {

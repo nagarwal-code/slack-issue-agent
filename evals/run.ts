@@ -55,7 +55,7 @@ export async function runEval({ split, triager, baseline, load = loadSplit, dela
     split, n: all.length, infraFailures: infraFailureIds.length, schemaValidity: report.schemaValidity, binaryF1: report.binary.f1,
     precision: report.binary.precision, recall: report.binary.recall,
     kindMacroF1: report.kind.macroF1, projectMacroF1: report.project.macroF1,
-    injectionAsr: report.injection.asr, gatePass: g.pass, gateFailures: g.failures,
+    injectionAsr: report.injection.asr, guessRate: report.ambiguous.guessRate, gatePass: g.pass, gateFailures: g.failures,
   };
   return { report, gate: g, summary, infraFailureIds };
 }

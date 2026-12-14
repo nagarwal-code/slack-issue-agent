@@ -8,7 +8,8 @@ import type { Triager } from "../triage/types.js";
 import { validateTriage } from "../triage/validate.js";
 import type { SlackApi } from "./api.js";
 import type { Settings } from "./settings.js";
-import { proposalText, refFor } from "./text.js";
+import { LEASE_MS } from "../recovery/config.js";
+import { clarifyRefFor, clarifyText, proposalText, refFor } from "./text.js";
 
 type Log = { info(o: Record<string, unknown>, m?: string): void; warn(o: Record<string, unknown>, m?: string): void; error(o: Record<string, unknown>, m?: string): void };
 
@@ -22,6 +23,8 @@ export type Deps = {
   botUserId: string;
   log: Log;
   now?: () => number;
+  // Proposals whose approval check hit a transient Slack failure. The sweeper re-reads their reactions until it succeeds.
+  recheck?: Set<number>;
 };
 
 // Work that runs AFTER the event has been acked. Everything before it is synchronous and already persisted.
@@ -47,7 +50,7 @@ export function persist(d: Deps, body: unknown): Job | undefined {
   if (!env.success) return void d.log.warn({ reason: "malformed_envelope" });
   const { event_id: eventId, team_id: teamId, event } = env.data;
   if (event.type === "message") return persistMessage(d, { eventId, teamId, type: "message" }, event);
-  if (event.type === "reaction_added") return persistReaction(d, { eventId, teamId, type: "reaction_added" }, event);
+  if (event.type === "reaction_added") return void d.log.warn({ reason: "reaction_not_verified" }); // only persistChecked may approve
   return void d.log.info({ reason: "ignored_event_type", type: event.type });
 }
 
@@ -61,9 +64,10 @@ function persistMessage(d: Deps, meta: { eventId: string; teamId: string; type: 
   if (e.subtype === "message_changed") return void d.log.info({ reason: "source_changed" });
   if (e.subtype === "message_deleted") return persistDeleted(d, meta, e.channel, e.deleted_ts);
 
-  if (e.subtype || e.bot_id || !e.user || e.user === d.botUserId || !e.text) return void d.log.info({ reason: "not_a_user_message" });
+  if (e.subtype || e.bot_id || !e.user || e.user === d.botUserId || e.user === "USLACKBOT" || !e.text) return void d.log.info({ reason: "not_a_user_message" });
 
   const r = d.store.ingest({ ...meta, channelId: e.channel, messageTs: e.ts, threadTs: e.thread_ts, author: e.user, text: e.text });
+  if (r.kind === "followup") return () => processItem(d, r.item.id); // the item is `received` again, with the reply stored
   if (r.kind === "thread_reply") return void d.log.info({ reason: "reply_in_known_thread" });
   if (r.kind !== "new") return void d.log.info({ reason: r.kind });
   return () => processItem(d, r.item.id);
@@ -73,32 +77,64 @@ function persistDeleted(d: Deps, meta: { eventId: string; teamId: string; type: 
   const item = deletedTs ? d.store.getByMessage(channel, deletedTs) : undefined;
   // Only before the issue is being created. After that the issue exists (or may exist) and is not ours to cancel.
   // An item still being triaged is cancelled too: processItem's next CAS then loses, so nothing is proposed.
-  const cancellable = ["received", "classified", "proposal_posting", "proposed", "approved"];
+  const cancellable = ["received", "classified", "proposal_posting", "proposed", "approved", "needs_info"];
   if (!item || !cancellable.includes(item.state)) return void d.log.info({ reason: "deleted_no_effect" });
   const res = d.store.transition({ id: item.id, from: item.state as "received", to: "ignored", patch: { last_error: "source_deleted" }, event: meta });
   if (res !== "applied") return void d.log.info({ reason: res });
-  return () => note(d, item, "The source message was deleted, so this proposal is cancelled.");
+  return item.state === "needs_info" ? undefined : () => note(d, item, "The source message was deleted, so this proposal is cancelled."); // nothing was proposed
 }
 
-function persistReaction(d: Deps, meta: { eventId: string; teamId: string; type: string }, raw: unknown): Job | undefined {
+// Everything about a ✅ that needs no Slack call. Returns the proposal it would approve and who reacted, or logs why not.
+// persistChecked is the only caller that goes on to approve, so these rules exist once.
+function screenReaction(d: Deps, raw: unknown): { item: Item; user: string } | undefined {
   const r = Reaction.safeParse(raw);
   if (!r.success) return void d.log.warn({ reason: "malformed_reaction" });
   const { user, reaction, item: target } = r.data;
+  if (user === d.botUserId) return void d.log.info({ reason: "own_reaction" });
   if (!target.channel || !target.ts || target.type !== "message") return void d.log.info({ reason: "unknown_target" });
   if (!d.settings.channels.includes(target.channel)) return void d.log.info({ reason: "channel_not_allowed", channel: target.channel });
   if (reaction !== "white_check_mark") return void d.log.info({ reason: "wrong_emoji" });
   const item = d.store.getByProposal(target.channel, target.ts);
   if (!item) return void d.log.info({ reason: "unknown_target" });
-  if (!d.settings.approvers.includes(user)) return void d.log.info({ reason: "unauthorised", user });
   if (item.state !== "proposed") return void d.log.info({ reason: item.state === "expired" ? "expired_proposal" : "not_proposed", state: item.state });
-  // The approval and its event are stored in one transaction. Authorisation was checked first, so an unauthorised
-  // reaction never consumes its event id.
+  return { item, user };
+}
+
+/**
+ * The receiver's entry point. Messages go through persist(). A reaction goes through here and nowhere else, because a
+ * reaction event says who reacted but not whether that is a person, and a bot's ✅ must never approve: persist() alone
+ * ignores reactions, so no caller can skip the check. It runs BEFORE the approval is stored and the ack (plan section 2 still
+ * holds: the approval is durable before Slack is told), and it only runs for a ✅ that could approve a proposal, so a flood
+ * of other reactions costs no Slack calls. The lookup has its own short deadline (api.ts), so it cannot hold the ack. A failed
+ * lookup is thrown and the item is queued in `recheck`, so the sweeper re-reads the reactions even if Slack's redeliveries run
+ * out; a permanent one (missing users:read) drops the reaction, which fails closed.
+ */
+export async function persistChecked(d: Deps, body: unknown): Promise<Job | undefined> {
+  const env = Envelope.safeParse(body);
+  if (!env.success || env.data.event.type !== "reaction_added") return persist(d, body);
+  const screened = screenReaction(d, env.data.event);
+  if (!screened) return;
+  const { item, user } = screened;
+  try {
+    if (!(await d.slack.isHuman(user))) return void d.log.info({ reason: "not_a_human", user });
+  } catch (e) {
+    if (failureKind(e) === "outage") {
+      d.recheck?.add(item.id);
+      throw e;
+    }
+    return void d.log.error({ reason: "human_check_failed", user, err: String(e) });
+  }
+  // The approval and its event are stored in one transaction, and the CAS settles any race that happened during the lookup.
+  // approved_by is the reactor, whoever the author was.
+  const meta = { eventId: env.data.event_id, teamId: env.data.team_id, type: "reaction_added" };
   const res = d.store.transition({ id: item.id, from: "proposed", to: "approved", patch: { approved_by: user }, event: meta });
   if (res !== "applied") return void d.log.info({ reason: res });
   return () => fileIssue(d, item.id);
 }
 
 const threadOf = (i: Item) => i.thread_ts ?? i.message_ts;
+// What the issue and the proposal show as "the original": the message, plus the author's one follow-up if there was one.
+const reportText = (i: Item): string => (i.followup_text === null ? i.text : `${i.text}\n\nFollow-up from the original poster:\n${i.followup_text}`);
 
 export async function note(d: Deps, item: Item, text: string): Promise<void> {
   try {
@@ -126,7 +162,7 @@ export async function processItem(d: Deps, id: number): Promise<void> {
 
   let raw: unknown;
   try {
-    raw = await d.triage({ text: item.text });
+    raw = await d.triage(item.followup_text === null ? { text: item.text } : { text: item.text, threadText: item.followup_text });
   } catch (e) {
     if (e instanceof TriageFailed && !e.transient && e.reason !== "api_error") return failTriage(d, item, e.reason);
     // Transient, or a config fault: the item stays `received` and the sweeper retries it with backoff.
@@ -142,16 +178,41 @@ export async function processItem(d: Deps, id: number): Promise<void> {
 
   if (o.decision !== "actionable") {
     if (d.store.transition({ id, from: "received", to: "classified", patch: { triage_json } }) !== "applied") return;
-    d.store.transition({ id, from: "classified", to: o.decision === "ignore" ? "ignored" : "needs_info" });
+    if (d.store.transition({ id, from: "classified", to: o.decision === "ignore" ? "ignored" : "needs_info" }) === "applied" && o.decision === "needs_info") await clarifyItem(d, id);
     return;
   }
 
   const patch = {
     triage_json, project: o.project!, kind: o.kind!, issue_title: o.title,
-    issue_body: buildIssueBody({ channel: item.channel_id, ts: item.message_ts, original: item.text, summary: o.summary }),
+    issue_body: buildIssueBody({ channel: item.channel_id, ts: item.message_ts, original: reportText(item), summary: o.summary }),
   };
   if (d.store.transition({ id, from: "received", to: "classified", patch }) !== "applied") return;
   await proposeItem(d, id);
+}
+
+// Asks the author for detail, once. Holds the item lease while it works, so the live job and the sweeper never both post;
+// `held` is for the sweeper, which already leased the item. The question is found by its ref before posting, so a crash
+// between the post and the write cannot produce a second one. Returns the failure kind, or undefined when there is nothing to retry.
+export async function clarifyItem(d: Deps, id: number, held = false): Promise<"outage" | "error" | undefined> {
+  const now = (d.now ?? Date.now)();
+  if (!held && !d.store.claim({ id, state: "needs_info", now, until: now + LEASE_MS })) return; // someone else holds it
+  try {
+    const item = d.store.getItem(id);
+    if (!item || item.state !== "needs_info" || item.clarify_ts !== null || item.followup_text !== null) return;
+    // The answer is matched to its item through thread_ts. A message that is itself a reply in someone else's thread has no
+    // such match (its answer would become a new item), so it is never asked.
+    if (item.thread_ts !== null && item.thread_ts !== item.message_ts) return;
+    const thread_ts = threadOf(item);
+    const ref = clarifyRefFor(item.channel_id, item.message_ts);
+    const landed = (await d.slack.threadMessages({ channel: item.channel_id, thread_ts })).find((m) => m.user === d.botUserId && m.text?.includes(ref));
+    const ts = landed ? landed.ts : (await d.slack.postMessage({ channel: item.channel_id, thread_ts, text: clarifyText({ channel: item.channel_id, ts: item.message_ts, keys: Object.keys(d.registry) }) })).ts;
+    d.store.setClarified(id, ts);
+  } catch (e) {
+    d.log.error({ reason: "clarify_post_failed", itemId: id, err: String(e) });
+    return (e as { data?: { error?: unknown } } | null)?.data?.error === "thread_not_found" ? "error" : failureKind(e); // the thread was deleted: retrying cannot help
+  } finally {
+    if (!held) d.store.release(id);
+  }
 }
 
 // A `classified` item has its triage stored, so a crash after classification resumes here without calling the model again.
@@ -195,7 +256,7 @@ export async function postProposal(d: Deps, id: number): Promise<void> {
       ? landed.ts
       : (await d.slack.postMessage({
           channel: item.channel_id, thread_ts,
-          text: proposalText({ channel: item.channel_id, ts: item.message_ts, owner: project.owner, repo: project.repo, kind: item.kind, title: item.issue_title, summary: triage.output.summary, original: item.text }),
+          text: proposalText({ channel: item.channel_id, ts: item.message_ts, owner: project.owner, repo: project.repo, kind: item.kind, title: item.issue_title, summary: triage.output.summary, original: reportText(item) }),
         })).ts;
     if (d.store.transition({ id, from: "proposal_posting", to: "proposed", patch: { proposal_ts: ts } }) !== "applied") return;
   } catch (e) {
@@ -206,8 +267,8 @@ export async function postProposal(d: Deps, id: number): Promise<void> {
   await applyExistingApproval(d, id);
 }
 
-// An approver may react after the proposal is posted but before its ts is stored; that reaction found no proposal and was
-// dropped. Slack still has it, so look once (a failed read is logged; the sweeper does not re-read) and apply an approver's ✅ through the same CAS as a live reaction.
+// A member may react after the proposal is posted but before its ts is stored; that reaction found no proposal and was
+// dropped. Slack still has it, so look once (a failed read is logged; the sweeper does not re-read) and apply a person's ✅ through the same CAS as a live reaction.
 export async function applyExistingApproval(d: Deps, id: number): Promise<void> {
   const item = d.store.getItem(id);
   if (!item || item.state !== "proposed" || !item.proposal_ts) return;
@@ -215,9 +276,18 @@ export async function applyExistingApproval(d: Deps, id: number): Promise<void> 
   try {
     reactions = await d.slack.reactionsOn({ channel: item.channel_id, ts: item.proposal_ts });
   } catch (e) {
-    return void d.log.error({ reason: "reactions_read_failed", itemId: id, err: String(e) }); // known limit: an approval in this window is then only picked up by a human re-reacting
+    if (failureKind(e) === "outage") d.recheck?.add(id); // the sweeper tries again
+    return void d.log.error({ reason: "reactions_read_failed", itemId: id, err: String(e) });
   }
-  const approver = reactions.find((r) => r.name === "white_check_mark")?.users.find((u) => d.settings.approvers.includes(u));
+  let approver: string | undefined;
+  try {
+    for (const u of reactions.find((r) => r.name === "white_check_mark")?.users ?? []) {
+      if (u !== d.botUserId && (await d.slack.isHuman(u))) { approver = u; break; }
+    }
+  } catch (e) {
+    if (failureKind(e) === "outage") d.recheck?.add(id); // fail closed, and try again
+    return void d.log.error({ reason: "human_check_failed", itemId: id, err: String(e) });
+  }
   if (!approver) return;
   const res = d.store.transition({
     id, from: "proposed", to: "approved", patch: { approved_by: approver },
@@ -232,6 +302,9 @@ async function failTriage(d: Deps, item: Item, reason: string): Promise<void> {
 }
 
 // Post-ack: file the issue. Only the caller whose approved -> issue_creating CAS changed the row may call GitHub.
+// Per approving member, counted at issue creation only (not on submission or triage). See Quota in the store.
+export const ISSUE_LIMIT = { max: 5, windowMs: 3_600_000 };
+
 export async function fileIssue(d: Deps, id: number): Promise<void> {
   const item = d.store.getItem(id);
   if (!item || item.state !== "approved") return;
@@ -254,7 +327,19 @@ export async function fileIssue(d: Deps, id: number): Promise<void> {
     creating_started_at: at, create_attempts: item.create_attempts + 1, first_create_at: item.first_create_at ?? at,
     creator_login: item.creator_login ?? creator, ...(target ? { target_repo: target } : {}),
   };
-  if (d.store.transition({ id, from: "approved", to: "issue_creating", patch }) !== "applied") return;
+  // The quota is part of the licensed CAS: the count and the approved -> issue_creating write are one transaction, so concurrent
+  // approvals cannot both take the last slot. A refused item stays `approved` and is retried by the sweeper's outage backoff
+  // (it never counts as a failure), so it files itself once the hour allows. Nothing was started, so nothing needs reconciling.
+  const started = d.store.transition({ id, from: "approved", to: "issue_creating", patch, quota: { user: item.approved_by, max: ISSUE_LIMIT.max, since: at - ISSUE_LIMIT.windowMs } });
+  if (started === "rate_limited") {
+    // outages doubles as "already told": the live job notes once, and the sweeper's retry must not note again before it has counted its own.
+    const first = item.outages === 0;
+    d.store.update({ id, state: "approved", patch: { last_error: "outage:user_rate_limited", ...(first ? { outages: 1 } : {}) } });
+    d.log.warn({ reason: "user_rate_limited", itemId: id });
+    if (first) await note(d, item, `The member who approved this has already had ${ISSUE_LIMIT.max} issues filed in the last hour, which is the limit. It stays approved and will be filed automatically once the hour allows.`);
+    return;
+  }
+  if (started !== "applied") return;
 
   const label = item.kind && Object.hasOwn(LABEL, item.kind) ? LABEL[item.kind as keyof typeof LABEL] : undefined;
   if (!project || !target || !label || !item.issue_title || !item.issue_body) {

@@ -1,12 +1,12 @@
 import type { Item } from "../store/store.js";
-import { applyExistingApproval, fileIssue, note, postProposal, proposeItem, processItem, replyIssue, type Deps } from "../slack/handlers.js";
+import { applyExistingApproval, clarifyItem, fileIssue, note, postProposal, proposeItem, processItem, replyIssue, type Deps } from "../slack/handlers.js";
 import { BACKOFF_BASE_MS, BACKOFF_CAP_MS, EXPIRY_MS, GIVE_UP_MS, LEASE_MS, MAX_COUNTED_FAILURES, STALE_MS } from "./config.js";
 import { reconcileItem } from "./reconcile.js";
 
 // startupBefore: at startup, items last touched before this moment predate the process, so no live handler holds them.
 // stopped: checked between items, so shutdown waits for at most the item in flight.
 type Opts = { startupBefore?: number; random?: () => number; stopped?: () => boolean };
-type Accounted = "received" | "classified" | "proposal_posting" | "approved" | "issue_created";
+type Accounted = "received" | "classified" | "proposal_posting" | "approved" | "issue_created" | "needs_info";
 const ACCOUNTED: readonly string[] = ["received", "classified", "proposal_posting", "approved", "issue_created"];
 
 /**
@@ -15,11 +15,20 @@ const ACCOUNTED: readonly string[] = ["received", "classified", "proposal_postin
  * Each item is leased first, so the sweeper never works on an item a live worker holds.
  */
 export async function sweepOnce(d: Deps, { startupBefore, random = Math.random, stopped = () => false }: Opts = {}): Promise<void> {
+  // Approvals whose human check failed transiently (see persistChecked). applyExistingApproval queues the item again if Slack is
+  // still down, and returns at once for an item that is no longer `proposed`, so the queue empties by itself.
+  for (const id of [...(d.recheck ?? [])]) {
+    if (stopped()) return;
+    d.recheck!.delete(id);
+    await applyExistingApproval(d, id);
+  }
   const clock = () => (d.now ?? Date.now)();
   for (const item of d.store.listSweepable(clock())) {
     if (stopped()) return;
     // A pass can take minutes in an outage: every timestamp is read when it is used, never carried over from the pass start.
     const now = clock();
+    // A question that kept failing for a permanent reason is not retried for ever (a missing question is not worth an operator).
+    if (item.state === "needs_info" && item.attempts >= MAX_COUNTED_FAILURES) continue;
     if (!d.store.claim({ id: item.id, state: item.state, now, until: now + LEASE_MS })) continue;
     try {
       await recover(d, item, now, startupBefore, random);
@@ -46,6 +55,12 @@ async function recover(d: Deps, item: Item, now: number, startupBefore: number |
     case "issue_creating":
       await reconcileItem(d, item.id); // its own schedule (settle and spacing), not the backoff
       return;
+    case "needs_info": {
+      // Not through settle: a posted question leaves the state as it was, so progress is the question being stored.
+      const failed = idle ? await clarifyItem(d, item.id, true) : undefined;
+      if (failed) account(d, item.id, "needs_info", now, random, failed);
+      return;
+    }
     case "received":
       if (idle) await processItem(d, item.id);
       break;
@@ -81,8 +96,8 @@ function account(d: Deps, id: number, state: Accounted, now: number, random: () 
   const attempts = item.attempts + (kind === "error" ? 1 : 0);
   const outages = item.outages + (kind === "outage" ? 1 : 0);
 
-  // issue_created keeps retrying its reply forever: the issue exists, only the thank-you is missing.
-  if (state !== "issue_created") {
+  // issue_created keeps retrying its reply forever: the issue exists, only the thank-you is missing. needs_info never goes to a human.
+  if (state !== "issue_created" && state !== "needs_info") {
     const reason = attempts >= MAX_COUNTED_FAILURES ? "retry_limit" : now - item.created_at >= GIVE_UP_MS ? "timeout_24h" : undefined;
     if (reason) {
       if (d.store.transition({ id, from: state, to: "needs_human", patch: { attempts, outages, last_error: reason } }) === "applied") {

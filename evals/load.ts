@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { EvalCase } from "./schema.js";
+import { loadRegistry, registryDescriptions } from "../src/registry.js";
 
 export function parseCases(jsonl: string, registryKeys: string[]): EvalCase[] {
   const seen = new Set<string>();
@@ -22,8 +23,9 @@ export function parseCases(jsonl: string, registryKeys: string[]): EvalCase[] {
   return out;
 }
 
+// Evals run against the production registry, so routing ambiguity (mobile vs web vs backend) is what gets measured.
 export const registryFixture = (): Record<string, string> =>
-  JSON.parse(readFileSync(new URL("./registry.fixture.json", import.meta.url), "utf8")) as Record<string, string>;
+  registryDescriptions(loadRegistry(new URL("../registry.json", import.meta.url).pathname));
 export const registryKeys = (): string[] => Object.keys(registryFixture());
 
 export const loadSplit = (split: "dev" | "holdout"): EvalCase[] =>

@@ -1,11 +1,19 @@
 import type { CreateOutcome, FindOutcome } from "../../src/github/index.js";
 import type { SlackApi } from "../../src/slack/api.js";
 
-export function fakeSlack(opts: { failOn?: (text: string) => boolean; failReactions?: boolean; failError?: Error } = {}) {
+export function fakeSlack(opts: { failOn?: (text: string) => boolean; failReactions?: boolean; failError?: Error; bots?: string[]; lookupError?: Error; publicChannels?: string[]; channelError?: Error } = {}) {
   const posts: { channel: string; thread_ts: string; text: string; ts: string }[] = [];
   const reactions = new Map<string, { name: string; users: string[] }[]>(); // key: channel|ts
   const channelHistory: { channel: string; ts: string; user?: string; text?: string; thread_ts?: string; subtype?: string; bot_id?: string }[] = [];
   const api: SlackApi = {
+    async isPrivateChannel(channel) {
+      if (opts.channelError) throw opts.channelError;
+      return !(opts.publicChannels ?? []).includes(channel);
+    },
+    async isHuman(userId) {
+      if (opts.lookupError) throw opts.lookupError;
+      return !(opts.bots ?? []).includes(userId);
+    },
     async reactionsOn({ channel, ts }) {
       if (opts.failReactions) throw new Error("slack down");
       return reactions.get(`${channel}|${ts}`) ?? [];
@@ -65,8 +73,11 @@ export function fakeLog() {
 }
 
 export const AUTHOR = "U0000AUT1";
+// Any channel member can submit and approve. These are just two different members who are not the author.
 export const APPROVER = "U0000AP01";
 export const APPROVER2 = "U0000AP02";
+export const MEMBER3 = "U0000MEM3";
+export const OTHER_BOT = "U0000BOT2";
 export const BOT = "U0000BOT1";
 export const CHANNEL = "C0000001A";
 

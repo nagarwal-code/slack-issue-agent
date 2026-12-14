@@ -4,7 +4,7 @@ import { PersistFirstReceiver } from "../../src/slack/receiver.js";
 import { fakeLog } from "./fakes.js";
 
 // A stand-in for SocketModeClient: emits `slack_event` with an `ack` that records when it ran.
-function harness(persist: (body: unknown) => (() => Promise<void>) | undefined) {
+function harness(persist: (body: unknown) => (() => Promise<void>) | undefined | Promise<(() => Promise<void>) | undefined>) {
   const client = Object.assign(new EventEmitter(), { start: async () => {}, disconnect: async () => {} });
   const order: string[] = [];
   const log = fakeLog();
@@ -28,6 +28,23 @@ describe("PersistFirstReceiver (plan section 2: persist before ack)", () => {
 
   it("does NOT ack when persisting throws, so Slack redelivers", async () => {
     const h = harness(() => { throw new Error("disk full"); });
+    await h.deliver();
+    expect(h.order).toEqual(["persist"]);
+    expect(h.log.lines.some((l) => l.level === "error")).toBe(true);
+  });
+
+  it("waits for an asynchronous persist before it acks (the reaction human check runs there)", async () => {
+    let finish!: () => void;
+    const h = harness(() => new Promise((r) => (finish = () => { h.order.push("persisted"); r(undefined); })));
+    await h.deliver(); // 20 ms pass with persist still pending
+    expect(h.order).toEqual(["persist"]);
+    finish();
+    await new Promise((r) => setTimeout(r, 5));
+    expect(h.order).toEqual(["persist", "persisted", "ack"]);
+  });
+
+  it("does NOT ack when an asynchronous persist rejects, so Slack redelivers", async () => {
+    const h = harness(() => Promise.reject(new Error("users.info timed out")));
     await h.deliver();
     expect(h.order).toEqual(["persist"]);
     expect(h.log.lines.some((l) => l.level === "error")).toBe(true);

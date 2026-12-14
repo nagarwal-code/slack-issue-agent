@@ -21,6 +21,49 @@ describe("buildSystemPrompt", () => {
   });
 });
 
+describe("buildSystemPrompt routing rules", () => {
+  const p = buildSystemPrompt(registry);
+  const lower = p.toLowerCase();
+
+  it("says generic terms are not project evidence", () => {
+    expect(lower).toContain("generic terms are not evidence");
+    for (const w of ["click", "login", "checkout", "button", "page", "screen", "crash", "error", "slow", "auth", "session"]) expect(lower).toContain(w);
+  });
+
+  it("names what does count as evidence", () => {
+    for (const w of ["browser", "ios", "android", "mobile app", "push notification", "http status", "endpoint", "database", "orders", "payments"]) expect(lower).toContain(w);
+    // The registry puts words like "app" and "page" in a single description; the list above must stay closed, or those become evidence.
+    expect(lower).not.toContain("appears in only one project");
+  });
+
+  it("abstains to needs_info when nothing identifies exactly one project, and never guesses", () => {
+    expect(lower).toMatch(/real problem[^.]*nothing in it identifies exactly one project[^.]*needs_info/);
+    expect(lower).toMatch(/never decide by likelihood, convention or the order of the projects/);
+  });
+
+  it("limits the most-likely tie-break to messages that name several projects", () => {
+    expect(lower).toMatch(/names several projects[^.]*most likely lands/);
+    expect(lower).not.toContain("if a message spans several projects, pick");
+  });
+
+  it("keeps chatter and greetings as ignore", () => {
+    expect(lower).toMatch(/greetings?[^.]*ignore|ignore[^.]*greetings?/);
+    expect(lower).toMatch(/not needs_info/);
+  });
+
+  it("describes thread as the original author's reply to a bot question, read together with the message", () => {
+    expect(lower).toContain("original author");
+    expect(lower).toMatch(/"thread"[^.]*reply to a bot question/);
+    expect(lower).toMatch(/together as one report/);
+    expect(lower).toContain("combined text");
+  });
+
+  it("still contains no per-request input", () => {
+    expect(buildSystemPrompt(registry)).toBe(p);
+    expect(p).not.toContain("login button is completely unresponsive");
+  });
+});
+
 describe("buildUserTurn", () => {
   it("JSON-encodes hostile text so it round-trips as one string field", () => {
     const { content } = buildUserTurn({ text: hostile });

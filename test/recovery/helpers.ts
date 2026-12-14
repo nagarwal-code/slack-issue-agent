@@ -3,7 +3,7 @@ import type { Deps } from "../../src/slack/handlers.js";
 import { openStore } from "../../src/store/store.js";
 import { tempDbPath } from "../store/helpers.js";
 import { APPROVER, BOT, CHANNEL, fakeGitHub, fakeLog, fakeSlack, msgBody, output, reactionBody } from "../slack/fakes.js";
-import { persist } from "../../src/slack/handlers.js";
+import { persist, persistChecked } from "../../src/slack/handlers.js";
 
 export const registry = loadRegistry("registry.json");
 export const MIN = 60_000;
@@ -16,8 +16,8 @@ export function world(o: { path?: string; github?: ReturnType<typeof fakeGitHub>
   const slack = o.slack ?? fakeSlack();
   const log = fakeLog();
   const deps: Deps = {
-    store, slack, github, registry, log, botUserId: BOT, now: () => clock.t,
-    settings: { channels: [CHANNEL], approvers: [APPROVER] },
+    store, slack, github, registry, log, botUserId: BOT, now: () => clock.t, recheck: new Set<number>(),
+    settings: { channels: [CHANNEL] },
     triage: async () => output(),
   };
   return { clock, store, github, slack, log, deps };
@@ -30,6 +30,6 @@ export async function approved(w: World, ts = "1700000000.000100") {
   await run!();
   const item = w.store.getByMessage(CHANNEL, ts)!;
   const proposalTs = w.store.getItem(item.id)!.proposal_ts!;
-  persist(w.deps, reactionBody({ ts: proposalTs })); // approved; the filing job is deliberately not run
+  await persistChecked(w.deps, reactionBody({ ts: proposalTs })); // approved; the filing job is deliberately not run
   return { id: item.id, ts, proposalTs };
 }

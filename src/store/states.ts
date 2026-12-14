@@ -14,7 +14,7 @@ const next: Record<State, readonly State[]> = {
   approved: ["issue_creating", "ignored", "needs_human"],
   issue_creating: ["issue_created", "failed", "needs_human", "approved"], // approved: the one more attempt after clean reconciliation
   issue_created: ["replied"],
-  needs_info: ["classified"],
+  needs_info: ["classified", "received", "ignored"], // received: the author's one follow-up reply (store.ingest does that write itself); ignored: the source message was deleted
   // needs_human exits only through store.resolve (the operator command). store.transition refuses to leave it.
   needs_human: ["issue_created", "approved", "ignored"],
   replied: [], triage_failed: [], expired: [], ignored: [], failed: [],
