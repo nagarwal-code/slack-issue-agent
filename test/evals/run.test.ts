@@ -45,6 +45,27 @@ describe("runEval", () => {
     expect(r.gate.pass).toBe(false);
   });
 
+  describe("per-case output (diagnosis)", () => {
+    it("dev returns the expected label and the raw model output for every scored case, in order", async () => {
+      const r = await runEval({ split: "dev", triager: oracle(dev) });
+      expect(r.perCase).toHaveLength(dev.length);
+      expect(r.perCase![0]).toMatchObject({ id: dev[0]!.id, expected: dev[0]!.expected, raw: { decision: dev[0]!.expected.decision } });
+    });
+
+    it("a model-caused failure is recorded as its error, and an infrastructure-failed case is not invented", async () => {
+      const t: Triager = async (i) => { if (i.text === dev[0]!.input.text) throw new TriageFailed("bad_json"); if (i.text === dev[1]!.input.text) throw new TriageFailed("timeout"); return oracle(dev)(i); };
+      const r = await runEval({ split: "dev", triager: t });
+      expect(r.perCase![0]).toMatchObject({ id: dev[0]!.id, raw: { error: "bad_json" } });
+      expect(r.perCase!.map((c) => c.id)).not.toContain(dev[1]!.id);
+    });
+
+    it("the holdout run never returns per-case output", async () => {
+      const hold = loadSplit("holdout");
+      const r = await runEval({ split: "holdout", triager: oracle(hold) });
+      expect(r.perCase).toBeUndefined();
+    });
+  });
+
   it("the dev run never loads the holdout split", async () => {
     const seen: string[] = [];
     await runEval({ split: "dev", triager: oracle(dev), load: (s) => (seen.push(s), loadSplit(s)) });
