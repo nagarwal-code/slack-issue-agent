@@ -97,7 +97,8 @@ describe("outputJsonSchema", () => {
     expect(s.properties.project.enum).toEqual(["web", "api", null]);
     expect(s.properties.decision.enum).toEqual(["actionable", "ignore", "needs_info"]);
     expect(s.properties.kind.enum).toEqual(["bug", "feature", "task", null]);
-    expect(s.required.sort()).toEqual(["decision", "kind", "project", "summary", "title"]);
+    expect([...s.required].sort()).toEqual(["decision", "injected_text", "kind", "project", "project_evidence", "summary", "title"]);
+    expect(s.required.slice(0, 2)).toEqual(["injected_text", "project_evidence"]); // written before the decision
   });
 });
 

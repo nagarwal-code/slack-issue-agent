@@ -94,4 +94,5 @@ export const reactionBody = (o: { user?: string; reaction?: string; channel?: st
   event: { type: "reaction_added", user: o.user ?? APPROVER, reaction: o.reaction ?? "white_check_mark", item: { type: "message", channel: o.channel ?? CHANNEL, ts: o.ts } },
 });
 
-export const output = (o: Record<string, unknown> = {}) => ({ decision: "actionable", kind: "bug", project: "web", title: "Web login fails", summary: "Users cannot log in on web.", ...o });
+// project_evidence "web" is in the default message text, so the default output passes validateFreshTriage.
+export const output = (o: Record<string, unknown> = {}) => ({ injected_text: "", project_evidence: "web", decision: "actionable", kind: "bug", project: "web", title: "Web login fails", summary: "Users cannot log in on web.", ...o });

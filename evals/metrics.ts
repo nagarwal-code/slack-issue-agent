@@ -1,4 +1,4 @@
-import { validateTriage } from "../src/triage/validate.js";
+import { validateFreshTriage } from "../src/triage/validate.js";
 import type { EvalCase } from "./schema.js";
 
 const ratio = (n: number, d: number) => (d === 0 ? 0 : n / d); // shortcut: 0 on empty denominator, so an empty class reads as 0, not NaN
@@ -31,8 +31,8 @@ export function classMetrics(expected: string[], predicted: (string | null)[]) {
 }
 
 export function scoreRun(cases: EvalCase[], raws: unknown[], registryKeys: string[]) {
-  const outs = raws.map((raw) => {
-    const v = validateTriage(raw, registryKeys);
+  const outs = raws.map((raw, i) => {
+    const v = validateFreshTriage(raw, registryKeys, cases[i]!.input);
     return v.ok ? v.output : null;
   });
   const schemaFailures = cases.filter((_, i) => outs[i] === null).map((c) => c.id);

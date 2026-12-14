@@ -5,7 +5,7 @@ import type { State } from "../store/states.js";
 import type { Store, Item } from "../store/store.js";
 import { TriageFailed } from "../triage/triage.js";
 import type { Triager } from "../triage/types.js";
-import { validateTriage } from "../triage/validate.js";
+import { validateFreshTriage, validateTriage } from "../triage/validate.js";
 import type { SlackApi } from "./api.js";
 import type { Settings } from "./settings.js";
 import { LEASE_MS } from "../recovery/config.js";
@@ -160,9 +160,10 @@ export async function processItem(d: Deps, id: number): Promise<void> {
   const item = d.store.getItem(id);
   if (!item || item.state !== "received") return;
 
+  const input = item.followup_text === null ? { text: item.text } : { text: item.text, threadText: item.followup_text };
   let raw: unknown;
   try {
-    raw = await d.triage(item.followup_text === null ? { text: item.text } : { text: item.text, threadText: item.followup_text });
+    raw = await d.triage(input);
   } catch (e) {
     if (e instanceof TriageFailed && !e.transient && e.reason !== "api_error") return failTriage(d, item, e.reason);
     // Transient, or a config fault: the item stays `received` and the sweeper retries it with backoff.
@@ -171,7 +172,7 @@ export async function processItem(d: Deps, id: number): Promise<void> {
     return void d.log.error({ reason: "triage_unavailable", itemId: id, why });
   }
 
-  const v = validateTriage(raw, Object.keys(d.registry));
+  const v = validateFreshTriage(raw, Object.keys(d.registry), input);
   if (!v.ok) return failTriage(d, item, v.reason);
   const o = v.output;
   const triage_json = JSON.stringify(o);

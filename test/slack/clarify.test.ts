@@ -125,7 +125,7 @@ describe("clarification reply for needs_info", () => {
 describe("author follow-up", () => {
   it("re-triages the original with the reply, proposes once, and files exactly one issue", async () => {
     const w = world();
-    const inputs = scripted(w, needsInfo, output({ project: "mobile", title: "Login button unresponsive on iOS", summary: "Login button does not respond on iOS." }));
+    const inputs = scripted(w, needsInfo, output({ project_evidence: "iOS app", project: "mobile", title: "Login button unresponsive on iOS", summary: "Login button does not respond on iOS." }));
     await post(w)!();
     const reply = answer(w, { eventId: "EvFollow" });
     expect(reply).toBeTypeOf("function");
@@ -204,7 +204,7 @@ describe("author follow-up", () => {
 
   it("a crash after the reply was stored is recovered by the sweeper, still with the reply", async () => {
     const w = world();
-    const inputs = scripted(w, needsInfo, output({ project: "mobile" }));
+    const inputs = scripted(w, needsInfo, output({ project_evidence: "iOS app", project: "mobile" }));
     await post(w)!();
     answer(w); // stored (persist-before-ack) but the job never runs
     expect(item(w)).toMatchObject({ state: "received", followup_text: ANSWER });
@@ -218,7 +218,7 @@ describe("author follow-up", () => {
 
   it("a reply in the thread of an item that is already proposed is still dropped", async () => {
     const w = world();
-    scripted(w, output());
+    scripted(w, output({ project_evidence: "login button" }));
     await post(w)!();
     expect(answer(w)).toBeUndefined();
     expect(w.log.reasons()).toContain("reply_in_known_thread");

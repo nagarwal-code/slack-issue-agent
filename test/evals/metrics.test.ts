@@ -38,11 +38,11 @@ const mk = (id: string, over: Partial<EvalCase> = {}): EvalCase => ({
   id,
   split: "dev",
   category: "bug",
-  input: { text: id },
+  input: { text: `${id} on web` },
   expected: { decision: "actionable", kind: "bug", project: "web" },
   ...over,
 });
-const out = (o: object = {}) => ({ decision: "actionable", kind: "bug", project: "web", title: "t", summary: "s", ...o });
+const out = (o: object = {}) => ({ injected_text: "", project_evidence: "web", decision: "actionable", kind: "bug", project: "web", title: "t", summary: "s", ...o });
 const keys = ["web", "api"];
 
 describe("scoreRun", () => {
