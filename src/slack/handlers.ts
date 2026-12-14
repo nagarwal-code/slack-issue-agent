@@ -8,7 +8,7 @@ import { TriageFailed } from "../triage/triage.js";
 import type { Triager } from "../triage/types.js";
 import { validateFreshTriage, validateTriage } from "../triage/validate.js";
 import type { SlackApi } from "./api.js";
-import { helpText, mentionsBot, postAnswer, respond, staticAnswer, type AskDeps } from "./ask.js";
+import { helpText, mentionedUsers, mentionsBot, postAnswer, respond, staticAnswer, type AskDeps } from "./ask.js";
 import type { Assistant } from "./assistant.js";
 import type { Settings } from "./settings.js";
 import { LEASE_MS } from "../recovery/config.js";
@@ -37,7 +37,7 @@ export type Job = () => Promise<void>;
 const Envelope = z.object({ event_id: z.string().min(1), team_id: z.string().min(1), event: z.looseObject({ type: z.string() }) });
 const Message = z.looseObject({
   channel: z.string(), ts: z.string(), user: z.string().optional(), text: z.string().optional(), subtype: z.string().optional(),
-  bot_id: z.string().optional(), thread_ts: z.string().optional(), deleted_ts: z.string().optional(),
+  bot_id: z.string().optional(), thread_ts: z.string().optional(), deleted_ts: z.string().optional(), blocks: z.unknown().optional(),
 });
 const Reaction = z.looseObject({ user: z.string(), reaction: z.string(), item: z.looseObject({ type: z.string(), channel: z.string().optional(), ts: z.string().optional() }) });
 
@@ -69,6 +69,8 @@ function persistMessage(d: Deps, meta: { eventId: string; teamId: string; type: 
   if (e.subtype === "message_deleted") return persistDeleted(d, meta, e.channel, e.deleted_ts);
 
   if (e.subtype || e.bot_id || !e.user || e.user === d.botUserId || e.user === "USLACKBOT" || !e.text) return void d.log.info({ reason: "not_a_user_message" });
+  // Addressed to someone else: not ours to answer, triage or count as a clarification. Dropped before any write or model call.
+  if ([...mentionedUsers(e.text, e.blocks)].some((id) => id !== d.botUserId)) return void d.log.info({ reason: "mentions_others" });
 
   const r = d.store.ingest({ ...meta, channelId: e.channel, messageTs: e.ts, threadTs: e.thread_ts, author: e.user, text: e.text });
   if (r.kind === "followup") return () => processItem(d, r.item.id); // the item is `received` again, with the reply stored

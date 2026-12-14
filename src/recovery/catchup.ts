@@ -32,7 +32,7 @@ export async function catchUp(d: Deps, { max }: { max: number }): Promise<{ fed:
       const job = persist(d, {
         event_id: `catchup:${channel}:${m.ts}`,
         team_id: "catchup",
-        event: { type: "message", channel, ts: m.ts, user: m.user, text: m.text, thread_ts: m.thread_ts, subtype: m.subtype, bot_id: m.bot_id },
+        event: { type: "message", channel, ts: m.ts, user: m.user, text: m.text, thread_ts: m.thread_ts, subtype: m.subtype, bot_id: m.bot_id, blocks: m.blocks },
       });
       if (!job) continue;
       fed++;
