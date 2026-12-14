@@ -73,3 +73,9 @@ it("the oracle answers follow-up cases by text and thread together", async () =>
   expect(((await o(c.input)) as { decision: string }).decision).toBe(c.expected.decision);
   await expect(o({ text: c.input.text, threadText: "something else" })).rejects.toThrow(/unknown input/);
 });
+
+it("task-01 keeps its label: rotating staging API keys is an actionable backend task", () => {
+  const c = splits.dev.find((x) => x.id === "task-01")!;
+  expect(c.input.text).toBe("someone needs to rotate the staging API keys before Friday");
+  expect(c.expected).toEqual({ decision: "actionable", kind: "task", project: "backend" });
+});

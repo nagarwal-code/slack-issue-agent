@@ -4,7 +4,7 @@ import { CHANNEL, msgBody } from "../slack/fakes.js";
 import { approved, world } from "./helpers.js";
 
 const hist = (w: ReturnType<typeof world>, ts: string, o: Record<string, unknown> = {}) =>
-  w.slack.channelHistory.push({ channel: CHANNEL, ts, user: "U0000AUT1", text: `message ${ts}`, ...o });
+  w.slack.channelHistory.push({ channel: CHANNEL, ts, user: "U0000AUT1", text: `message ${ts} on the web`, ...o });
 
 describe("catchUp (startup, plan section 2)", () => {
   it("does not backfill an empty database: the first run must not triage a channel's whole history", async () => {
