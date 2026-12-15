@@ -15,6 +15,7 @@ import { persistChecked, type Deps } from "./slack/handlers.js";
 import { PersistFirstReceiver } from "./slack/receiver.js";
 import { loadSettings } from "./slack/settings.js";
 import { dbPath, openStore } from "./store/store.js";
+import { createConverser } from "./converse/converse.js";
 import { createTriager, newClient } from "./triage/triage.js";
 
 const STARTUP_LOOKUP_MS = 10_000;
@@ -65,6 +66,7 @@ async function main() {
     slack,
     recheck: new Set<number>(),
     triage: createTriager({ client: newClient(), registry: registryDescriptions(registry) }),
+    converse: createConverser({ client: newClient(0), registry: registryDescriptions(registry) }), // no retries: a 429 means "try again", not a second spend
     github: createGitHub({ token: config.githubToken }),
   };
   const startupBefore = Date.now(); // items older than this predate the process: no live handler holds them

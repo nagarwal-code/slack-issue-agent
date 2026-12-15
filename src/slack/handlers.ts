@@ -3,12 +3,14 @@ import { buildIssueBody, type createGitHub } from "../github/index.js";
 import type { Registry } from "../registry.js";
 import type { State } from "../store/states.js";
 import type { Store, Item } from "../store/store.js";
+import type { Converser } from "../converse/converse.js";
 import { TriageFailed } from "../triage/triage.js";
 import type { Triager } from "../triage/types.js";
 import { validateTriage } from "../triage/validate.js";
 import type { SlackApi } from "./api.js";
 import type { Settings } from "./settings.js";
 import { LEASE_MS } from "../recovery/config.js";
+import { addressedToBot, stripBotMention } from "./mention.js";
 import { clarifyRefFor, clarifyText, proposalText, refFor } from "./text.js";
 
 type Log = { info(o: Record<string, unknown>, m?: string): void; warn(o: Record<string, unknown>, m?: string): void; error(o: Record<string, unknown>, m?: string): void };
@@ -17,6 +19,8 @@ export type Deps = {
   store: Store;
   slack: SlackApi;
   triage: Triager;
+  // Free-text answers for a message that mentions only our bot. Absent = the bot never chats.
+  converse?: Converser;
   github: Pick<ReturnType<typeof createGitHub>, "createIssue" | "findByMarker" | "login">;
   registry: Registry;
   settings: Settings;
@@ -68,7 +72,12 @@ function persistMessage(d: Deps, meta: { eventId: string; teamId: string; type: 
 
   const r = d.store.ingest({ ...meta, channelId: e.channel, messageTs: e.ts, threadTs: e.thread_ts, author: e.user, text: e.text });
   if (r.kind === "followup") return () => processItem(d, r.item.id); // the item is `received` again, with the reply stored
-  if (r.kind === "thread_reply") return void d.log.info({ reason: "reply_in_known_thread" });
+  if (r.kind === "thread_reply") {
+    // A follow-up to the bot inside a thread it already knows. Only the event record guards a repeat: no item is stored for it.
+    const { channel, ts, text } = { channel: e.channel, ts: e.ts, text: e.text }; // narrowed here: the closure below would lose it
+    if (addressedToBot(text, d.botUserId)) return () => converse(d, { channel, ts, threadTs: e.thread_ts ?? null, text });
+    return void d.log.info({ reason: "reply_in_known_thread" });
+  }
   if (r.kind !== "new") return void d.log.info({ reason: r.kind });
   return () => processItem(d, r.item.id);
 }
@@ -178,7 +187,10 @@ export async function processItem(d: Deps, id: number): Promise<void> {
 
   if (o.decision !== "actionable") {
     if (d.store.transition({ id, from: "received", to: "classified", patch: { triage_json } }) !== "applied") return;
-    if (d.store.transition({ id, from: "classified", to: o.decision === "ignore" ? "ignored" : "needs_info" }) === "applied" && o.decision === "needs_info") await clarifyItem(d, id);
+    if (d.store.transition({ id, from: "classified", to: o.decision === "ignore" ? "ignored" : "needs_info" }) !== "applied") return;
+    if (o.decision === "needs_info") return void (await clarifyItem(d, id));
+    // Not work to track. If the message was meant for the bot alone, answer it. Only the CAS winner gets here, so it is at most once.
+    if (item.followup_text === null && addressedToBot(item.text, d.botUserId)) await converse(d, { channel: item.channel_id, ts: item.message_ts, threadTs: item.thread_ts, text: item.text });
     return;
   }
 
@@ -188,6 +200,32 @@ export async function processItem(d: Deps, id: number): Promise<void> {
   };
   if (d.store.transition({ id, from: "received", to: "classified", patch }) !== "applied") return;
   await proposeItem(d, id);
+}
+
+const CONTEXT_TURNS = 8;
+const CONVERSE_FAILED = "Sorry, I couldn't put an answer together just now. Please try again in a minute.";
+
+// Answers a message that mentions only our bot, in its thread. It reads the earlier thread messages for context and never
+// touches an item or GitHub. A failure posts one short apology and is not retried, so a member is never answered twice.
+export async function converse(d: Deps, m: { channel: string; ts: string; threadTs: string | null; text: string }): Promise<void> {
+  if (!d.converse) return;
+  const thread_ts = m.threadTs ?? m.ts;
+  let reply = CONVERSE_FAILED;
+  try {
+    const earlier = m.threadTs && m.threadTs !== m.ts ? await d.slack.threadMessages({ channel: m.channel, thread_ts }) : [];
+    const thread = earlier
+      .filter((t) => t.text && t.ts < m.ts) // ts strings have one fixed width, so string order is time order
+      .slice(-CONTEXT_TURNS)
+      .map((t) => ({ from: t.user === d.botUserId ? ("assistant" as const) : ("member" as const), text: t.text! }));
+    reply = await d.converse({ message: stripBotMention(m.text, d.botUserId), thread });
+  } catch (e) {
+    d.log.error({ reason: "converse_failed", err: String(e) });
+  }
+  try {
+    await d.slack.postMessage({ channel: m.channel, thread_ts, text: reply });
+  } catch (e) {
+    d.log.error({ reason: "converse_post_failed", err: String(e) });
+  }
 }
 
 // Asks the author for detail, once. Holds the item lease while it works, so the live job and the sweeper never both post;

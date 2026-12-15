@@ -16,14 +16,13 @@ export const clarifyRefFor = (channel: string, ts: string): string => `clarify-r
 // A fixed question: no Slack text goes into it. `keys` are registry keys (our config), so they are safe to show.
 export function clarifyText(p: { channel: string; ts: string; keys: readonly string[] }): string {
   return [
-    "I need a bit more detail before I can propose an issue.",
-    `Please reply in this thread with where it happens (${p.keys.map(escapeSlack).join(", ")}) and what you see.`,
-    "Only the original poster's first reply is used, and I will ask just once.",
+    "Thanks for the report! I need a bit more detail before I can draft an issue for it.",
+    `Could you reply in this thread with where it happens (${p.keys.map(escapeSlack).join(", ")}) and what you see? I'll use your first reply, and I'll only ask once.`,
     `Ref: \`${clarifyRefFor(p.channel, p.ts)}\``,
   ].join("\n");
 }
 
-// Original first and fenced, then the AI's words clearly labelled as generated.
+// The draft reads like a chat reply. The AI's words are labelled as generated, and the original stays visible, fenced, below them.
 export function proposalText(p: Proposal): string {
   // Escape one code point at a time and stop at the budget: never splits an emoji or an entity such as &amp;.
   let escaped = "";
@@ -39,13 +38,17 @@ export function proposalText(p: Proposal): string {
   // A zero-width space between backticks breaks every run of three or more, so the text cannot close our fence.
   const fenced = (cut ? `${escaped}…` : escaped).replace(/`{3,}/g, (run) => [...run].join("\u200b"));
   return [
-    "*Original message*",
+    "Thanks for flagging this! I've drafted a GitHub issue for it:",
+    "",
+    `*Title:* ${escapeSlack(oneLine(p.title))}`,
+    `*Repo:* \`${p.owner}/${p.repo}\` (${escapeSlack(p.kind)})`,
+    `*Summary:* ${escapeSlack(oneLine(p.summary))} _(AI-generated, may be wrong)_`,
+    "",
+    "*Your original message:*",
     "```",
     fenced,
     "```",
-    `*AI summary* (generated, may be wrong): ${escapeSlack(oneLine(p.summary))}`,
-    `*Proposed issue* in \`${p.owner}/${p.repo}\` (${escapeSlack(p.kind)}): ${escapeSlack(oneLine(p.title))}`,
-    "Any member of this channel: react with :white_check_mark: to file this issue.",
+    "If that looks right, react with :white_check_mark: and I'll file it. Anyone in this channel can approve.",
     `Ref: \`${refFor(p.channel, p.ts)}\``,
   ].join("\n");
 }

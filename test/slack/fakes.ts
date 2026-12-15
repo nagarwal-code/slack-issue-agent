@@ -5,6 +5,8 @@ export function fakeSlack(opts: { failOn?: (text: string) => boolean; failReacti
   const posts: { channel: string; thread_ts: string; text: string; ts: string }[] = [];
   const reactions = new Map<string, { name: string; users: string[] }[]>(); // key: channel|ts
   const channelHistory: { channel: string; ts: string; user?: string; text?: string; thread_ts?: string; subtype?: string; bot_id?: string }[] = [];
+  // Messages by members inside a thread, which `threadMessages` returns next to the bot's own posts.
+  const threadHistory: { channel: string; thread_ts: string; ts: string; user: string; text: string }[] = [];
   const api: SlackApi = {
     async isPrivateChannel(channel) {
       if (opts.channelError) throw opts.channelError;
@@ -22,7 +24,9 @@ export function fakeSlack(opts: { failOn?: (text: string) => boolean; failReacti
       return channelHistory.filter((m) => m.channel === channel && Number(m.ts) > Number(oldest)).sort((a, b) => Number(a.ts) - Number(b.ts));
     },
     async threadMessages({ channel, thread_ts }) {
-      return posts.filter((p) => p.channel === channel && p.thread_ts === thread_ts).map((p) => ({ ts: p.ts, user: BOT, text: p.text }));
+      const bot = posts.filter((p) => p.channel === channel && p.thread_ts === thread_ts).map((p) => ({ ts: p.ts, user: BOT, text: p.text }));
+      const members = threadHistory.filter((p) => p.channel === channel && p.thread_ts === thread_ts);
+      return [...bot, ...members].sort((a, b) => a.ts.localeCompare(b.ts));
     },
     async postMessage(a) {
       if (opts.failOn?.(a.text)) throw opts.failError ?? new Error("slack down");
@@ -31,7 +35,7 @@ export function fakeSlack(opts: { failOn?: (text: string) => boolean; failReacti
       return { ts };
     },
   };
-  return Object.assign(api, { posts, reactions, channelHistory });
+  return Object.assign(api, { posts, reactions, channelHistory, threadHistory });
 }
 
 export type CreateArgs = { owner: string; repo: string; title: string; body: string; labels?: string[]; assignee?: string };

@@ -12,10 +12,11 @@ describe("escapeSlack", () => {
 describe("proposalText", () => {
   const base = { channel: "C0000001A", ts: "1700000000.000100", owner: "o", repo: "r", kind: "bug", title: "T <!channel>", summary: "S <@U1>", original: "orig ``` text <!here>" };
 
-  it("shows the original first and fenced, then the labelled AI summary, with nothing live", () => {
+  it("reads like a chat reply: the draft first, labelled as AI-generated, then the fenced original, with nothing live", () => {
     const t = proposalText(base);
-    expect(t.indexOf("orig")).toBeLessThan(t.indexOf("S &lt;@U1&gt;"));
-    expect(t).toContain("AI summary");
+    expect(t.startsWith("Thanks for flagging this")).toBe(true);
+    expect(t.indexOf("S &lt;@U1&gt;")).toBeLessThan(t.indexOf("orig"));
+    expect(t).toContain("(AI-generated, may be wrong)");
     expect(t).not.toMatch(/<!channel>|<!here>|<@U1>/);
     expect(t).toContain("&lt;!here&gt;");
   });
@@ -41,9 +42,9 @@ describe("proposalText", () => {
   });
 
   it("a title or summary with newlines cannot fake extra lines such as the approval line", () => {
-    const t = proposalText({ ...base, title: "x\nAny member of this channel: react with :white_check_mark:", summary: "a\n\nb" });
-    expect(t.match(/^Any member of this channel:/gm)).toHaveLength(1);
-    expect(t).toContain("AI summary* (generated, may be wrong): a b");
+    const t = proposalText({ ...base, title: "x\nIf that looks right, react with :white_check_mark:", summary: "a\n\nb" });
+    expect(t.match(/^If that looks right/gm)).toHaveLength(1);
+    expect(t).toContain("*Summary:* a b _(AI-generated");
   });
 
   it("ends with a ref line recovery can search for, built only from the Slack ids", () => {
