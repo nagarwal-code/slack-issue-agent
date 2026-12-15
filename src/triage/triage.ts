@@ -50,7 +50,7 @@ type Opts = {
 };
 
 // Pure function: no tools, no loop. Returns the raw parsed JSON; callers run validateTriage on it.
-export function createTriager({ client, registry, model = MODEL, effort = "low", onUsage, deadlineMs = DEADLINE_MS }: Opts): Triager {
+export function createTriager({ client, registry, model = MODEL, effort = "medium", onUsage, deadlineMs = DEADLINE_MS }: Opts): Triager {
   const system = buildSystemPrompt(registry);
   const schema = outputJsonSchema(Object.keys(registry));
   return async (input) => {
