@@ -8,7 +8,7 @@ import { TriageFailed } from "../triage/triage.js";
 import type { Triager } from "../triage/types.js";
 import { validateFreshTriage, validateTriage } from "../triage/validate.js";
 import type { SlackApi } from "./api.js";
-import { helpText, mentionedUsers, mentionsBot, postAnswer, respond, staticAnswer, type AskDeps } from "./ask.js";
+import { helpText, mentionedUsers, mentionsBot, mentionsBroadcast, postAnswer, respond, staticAnswer, type AskDeps } from "./ask.js";
 import type { Assistant } from "./assistant.js";
 import type { Settings } from "./settings.js";
 import { LEASE_MS } from "../recovery/config.js";
@@ -71,6 +71,8 @@ function persistMessage(d: Deps, meta: { eventId: string; teamId: string; type: 
   if (e.subtype || e.bot_id || !e.user || e.user === d.botUserId || e.user === "USLACKBOT" || !e.text) return void d.log.info({ reason: "not_a_user_message" });
   // Addressed to someone else: not ours to answer, triage or count as a clarification. Dropped before any write or model call.
   if ([...mentionedUsers(e.text, e.blocks)].some((id) => id !== d.botUserId)) return void d.log.info({ reason: "mentions_others" });
+  // Our bot plus @channel/@here/a user group is a broadcast, not a message for us. A broadcast alone is still a normal message to triage.
+  if (mentionsBot(e.text, d.botUserId) && mentionsBroadcast(e.text, e.blocks)) return void d.log.info({ reason: "mentions_broadcast" });
 
   const r = d.store.ingest({ ...meta, channelId: e.channel, messageTs: e.ts, threadTs: e.thread_ts, author: e.user, text: e.text });
   if (r.kind === "followup") return () => processItem(d, r.item.id); // the item is `received` again, with the reply stored
