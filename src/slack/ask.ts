@@ -134,7 +134,8 @@ export const GITHUB_UNAVAILABLE = "I couldn't reach GitHub just now, so I don't 
 export const NOT_UNDERSTOOD = "I didn't find an issue to track in that message, and I'm not sure how to answer it.";
 export const BUSY = "I can't answer questions in detail right now because I'm a little backed up. Please try again in a few minutes.";
 
-export type Response = { kind: "report" } | { kind: "answer"; text: string; source: string };
+// `unsure` marks a "report" that is only a fallback guess (the model gave nothing usable), not the model's own call.
+export type Response = { kind: "report"; unsure?: true } | { kind: "answer"; text: string; source: string };
 
 async function counts(d: AskDeps): Promise<Response> {
   try {
@@ -151,7 +152,7 @@ async function counts(d: AskDeps): Promise<Response> {
 function fallback(d: AskDeps, topic: Topic | undefined, text: string): Response {
   if (topic && topic !== "issue_counts") return { kind: "answer", text: staticAnswer(topic, d.registry, d.issueLimit), source: `fixed_${topic}` };
   if (readsAsQuestion(text)) return { kind: "answer", text: `${BUSY}\n\n${staticAnswer("capabilities", d.registry, d.issueLimit)}`, source: "busy" };
-  return { kind: "report" };
+  return { kind: "report", unsure: true };
 }
 
 // What to do with a message that mentions the bot. Makes no write anywhere: the caller makes the answer at most once.

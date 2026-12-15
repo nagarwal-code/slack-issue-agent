@@ -84,7 +84,10 @@ function persistMessage(d: Deps, meta: { eventId: string; teamId: string; type: 
     return async () => {
       const a = askDeps(d);
       const res = await respond(a, text);
-      const out = res.kind === "answer" ? res : { text: staticAnswer("how_to_report", d.registry, ISSUE_LIMIT.max), source: "report_in_thread" };
+      // Only the model's own "report" gets the how-to-report text. A fallback guess (small talk the model could not answer) gets the help text.
+      const out = res.kind === "answer" ? res
+        : res.unsure ? { text: helpText(a), source: "help" }
+        : { text: staticAnswer("how_to_report", d.registry, ISSUE_LIMIT.max), source: "report_in_thread" };
       await postAnswer(a, { channel: e.channel, thread_ts, ...out });
     };
   }

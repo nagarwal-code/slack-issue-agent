@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { sweepOnce } from "../../src/recovery/sweep.js";
-import { askTopic, BUSY, countsAnswer, GITHUB_UNAVAILABLE, mentionsBot, staticAnswer } from "../../src/slack/ask.js";
+import { askTopic, BUSY, countsAnswer, GITHUB_UNAVAILABLE, mentionsBot, NOT_UNDERSTOOD, staticAnswer } from "../../src/slack/ask.js";
 import { assistantFacts, buildAssistantPrompt, buildQuestionTurn, MAX_QUESTION_CHARS } from "../../src/slack/assistant.js";
 import { TriageFailed } from "../../src/triage/triage.js";
 import { loadRegistry } from "../../src/registry.js";
@@ -274,6 +274,38 @@ describe("the assistant: natural-language questions answered by the model", () =
     expect(triage.n).toBe(1);
     expect(w.store.getByMessage(CHANNEL, TS)!.state).toBe("proposed");
     expect(w.github.calls).toHaveLength(0);
+  });
+
+  describe("small talk in a thread when the model gives no usable answer", () => {
+    const inThread = (w: World, text: string) => mention(w, `${AT} ${text}`, { ts: "1700000020.000100", user: MEMBER3, extra: { thread_ts: TS } })!();
+
+    it.each([
+      ["empty answer", reply("")],
+      ["schema-invalid output", { intent: "maybe", answer: 1 }],
+    ])("good night (%s): a short \"could not answer\" help text, not the how-to-report instructions", async (_n, raw) => {
+      const w = world();
+      await mention(w, "login is broken on the web")!();
+      w.deps.assistant = fakeAssistant(raw);
+      await inThread(w, "good night");
+      const t = w.slack.posts.at(-1)!.text;
+      expect(t).toContain(NOT_UNDERSTOOD);
+      expect(t).not.toContain("To report something");
+      expect(w.github.calls).toHaveLength(0);
+    });
+
+    it("a real report in a thread (the model says report) still gets the how-to-report instructions", async () => {
+      const w = world();
+      await mention(w, "login is broken on the web")!();
+      w.deps.assistant = fakeAssistant(reply("", { intent: "report" }));
+      await inThread(w, "checkout is also broken on the web");
+      expect(w.slack.posts.at(-1)!.text).toContain("To report something");
+    });
+  });
+
+  it("the assistant prompt asks for a short friendly reply to small talk and forbids an empty answer to a question", () => {
+    const p = buildAssistantPrompt("facts");
+    expect(p).toMatch(/good night/i);
+    expect(p).toMatch(/never leave .*answer.* empty/i);
   });
 
   it("model text is escaped: an injected ping, broadcast or link in the answer is inert", async () => {
