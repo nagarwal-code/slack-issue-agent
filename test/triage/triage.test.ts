@@ -33,7 +33,7 @@ describe("createTriager", () => {
     await triage({ text: hostile });
     const req = sent(create);
     expect(req.model).toBe("openai/gpt-oss-20b");
-    expect(req.reasoning_effort).toBe("low");
+    expect(req.reasoning_effort).toBe("medium");
     for (const k of ["tools", "tool_choice", "stream"]) expect(req).not.toHaveProperty(k);
     expect(req.messages).toHaveLength(2);
     expect(req.messages[0].role).toBe("system");
