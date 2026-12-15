@@ -54,7 +54,7 @@ type Call = { system: string; user: string; schema: Record<string, unknown>; nam
 // One schema-constrained JSON completion. No tools, no loop: shared by triage and question answering, so both get the same
 // deadline, failure mapping and token logging. Returns the raw parsed JSON; callers validate it.
 export async function callJson(
-  { client, model = MODEL, effort = "low", onUsage, deadlineMs = DEADLINE_MS }: Omit<Opts, "registry">,
+  { client, model = MODEL, effort = "medium", onUsage, deadlineMs = DEADLINE_MS }: Omit<Opts, "registry">,
   c: Call,
 ): Promise<unknown> {
   const t0 = Date.now();

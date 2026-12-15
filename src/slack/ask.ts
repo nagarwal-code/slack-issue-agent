@@ -37,6 +37,23 @@ export function mentionedUsers(text: string, blocks: unknown): Set<string> {
   walk(blocks);
   return ids;
 }
+// @channel, @here, @everyone and user groups, as text tokens or structured block elements. Not a person, but it makes a
+// message a broadcast rather than one addressed to our bot alone.
+export function mentionsBroadcast(text: string, blocks: unknown): boolean {
+  if (/<!(?:channel|here|everyone|subteam\^[A-Z0-9]+)/.test(text)) return true;
+  const walk = (n: unknown): boolean => {
+    if (Array.isArray(n)) return n.some(walk);
+    if (!n || typeof n !== "object") return false;
+    const o = n as { type?: unknown; elements?: unknown };
+    return o.type === "broadcast" || o.type === "usergroup" || walk(o.elements);
+  };
+  return walk(blocks);
+}
+
+// Backstop for the prompt: the ask path has no way to file or look up an issue, so an answer that claims it did, or that
+// carries a link or issue number, is made up. Live issue counts come from GitHub, never from this text.
+const claimsAction = (t: string): boolean => /https?:\/\/|\bwww\.|\b(?:has|have|had|was|were|been|is now|already)\b[^.\n]{0,40}\b(?:created|filed|opened|submitted|logged|linked)\b|\bissue\s*#\d+|#\d{2,}/i.test(t);
+
 const stripMentions = (text: string): string => text.replace(/<@[A-Z0-9]+(\|[^>]*)?>/g, " ").replace(/\s+/g, " ").trim();
 
 export const readsAsQuestion = (text: string): boolean => QUESTION.test(stripMentions(text).toLowerCase());
@@ -155,6 +172,13 @@ export async function respond(d: AskDeps, text: string): Promise<Response> {
   }
   if (r.data.intent === "report") return { kind: "report" };
   if (r.data.issue_counts) return counts(d);
+  if (claimsAction(r.data.answer)) {
+    d.log.error({ reason: "assistant_claimed_action" });
+    // Still a question, so never triaged: a fixed answer for its topic, else the standard "I could not answer that" help.
+    return topic
+      ? { kind: "answer", text: staticAnswer(topic, d.registry, d.issueLimit), source: `fixed_${topic}` }
+      : { kind: "answer", text: helpText(d), source: "help" };
+  }
   // Model text is escaped like any untrusted text: it cannot ping anyone or post a live link.
   return { kind: "answer", text: escapeSlack(r.data.answer), source: "assistant" };
 }

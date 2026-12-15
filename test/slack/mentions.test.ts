@@ -103,6 +103,32 @@ describe("messages that mention anyone but our bot are ignored before any model 
     expectIgnored(w, c, send(w, `${at(BOT)} ${at(MEMBER3)} login is broken on the web`));
   });
 
+  it.each([
+    ["@channel", "<!channel>"],
+    ["@here", "<!here>"],
+    ["@everyone", "<!everyone>"],
+    ["a user group", "<!subteam^S0ABC123|@oncall>"],
+  ])("our bot together with %s is ignored: a broadcast is not a message for us alone", (_n, token) => {
+    const w = world();
+    const c = counted(w);
+    expectIgnored(w, c, send(w, `${token} ${at(BOT)} what can you do?`));
+  });
+
+  it("a broadcast in the structured blocks only (no token in the text) is ignored too", () => {
+    const w = world();
+    const c = counted(w);
+    const job = send(w, `${at(BOT)} what can you do?`, { blocks: richText({ type: "broadcast", range: "here" }, userEl(BOT), textEl(" what can you do?")) });
+    expectIgnored(w, c, job);
+  });
+
+  it("a broadcast WITHOUT our bot is not a reason to drop an issue report: normal triage", async () => {
+    const w = world();
+    const c = counted(w);
+    await send(w, "<!here> login is broken on the web")!();
+    expect(c.triage.n).toBe(1);
+    expect(c.assistant.questions).toHaveLength(0);
+  });
+
   it("no mention at all: normal triage and proposal, unchanged", async () => {
     const w = world();
     const c = counted(w);
