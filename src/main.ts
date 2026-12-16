@@ -39,6 +39,7 @@ async function main() {
   const store = openStore(dbPath());
   store.releaseAllLeases(); // only one instance can run, so a lease left in the file belongs to a dead process
 
+  // eslint-disable-next-line prefer-const -- read by the receiver callbacks below, assigned once the receiver exists
   let deps: Deps;
   const receiver = new PersistFirstReceiver({
     client: new SocketModeClient({ appToken: config.slackAppToken }),
@@ -71,6 +72,7 @@ async function main() {
     github: createGitHub({ token: config.githubToken }),
   };
   const startupBefore = Date.now(); // items older than this predate the process: no live handler holds them
+  // eslint-disable-next-line prefer-const -- read by shutdown() below, assigned once the sweeper starts
   let sweeper: ReturnType<typeof startSweeper> | undefined;
   let closing = false;
   const shutdown = async (signal: string) => {

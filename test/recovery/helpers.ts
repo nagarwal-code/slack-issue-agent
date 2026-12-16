@@ -2,7 +2,7 @@ import { loadRegistry } from "../../src/registry.js";
 import type { Deps } from "../../src/slack/handlers.js";
 import { openStore } from "../../src/store/store.js";
 import { tempDbPath } from "../store/helpers.js";
-import { fakeAssistant, APPROVER, BOT, CHANNEL, fakeGitHub, fakeLog, fakeSlack, msgBody, output, reactionBody } from "../slack/fakes.js";
+import { fakeAssistant, BOT, CHANNEL, fakeGitHub, fakeLog, fakeSlack, msgBody, output, reactionBody } from "../slack/fakes.js";
 import { persist, persistChecked } from "../../src/slack/handlers.js";
 
 export const registry = loadRegistry("registry.json");

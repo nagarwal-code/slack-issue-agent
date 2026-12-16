@@ -1,0 +1,23 @@
+services:
+  agent:
+    build: .
+    init: true
+    env_file: .env
+    restart: unless-stopped
+    networks: [agent-net]
+    stop_grace_period: 30s
+    healthcheck:
+      # Proves the process holds its lock, i.e. is alive. It does not prove Slack connectivity (no HTTP endpoint).
+      test: ["CMD", "node", "-e", "process.kill(parseInt(require('fs').readFileSync(process.env.LOCK_PATH,'utf8')),0)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    volumes:
+      - agent-data:/data
+      - ./config.json:/app/config.json:ro
+networks:
+  agent-net:
+
+volumes:
+  agent-data:

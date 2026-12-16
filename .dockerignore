@@ -1,0 +1,16 @@
+.git
+.github
+node_modules
+dist
+.env
+.env.*
+config.json
+agent.db*
+agent.lock
+evals
+test
+scripts
+docs
+*.md
+Dockerfile
+docker-compose.yml

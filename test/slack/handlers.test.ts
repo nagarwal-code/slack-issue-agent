@@ -6,7 +6,7 @@ import { persist, persistChecked, type Deps } from "../../src/slack/handlers.js"
 import { openStore } from "../../src/store/store.js";
 import { TriageFailed } from "../../src/triage/triage.js";
 import { tempDbPath } from "../store/helpers.js";
-import { fakeAssistant, APPROVER, APPROVER2, AUTHOR, BOT, CHANNEL, fakeGitHub, fakeLog, fakeSlack, msgBody, output, reactionBody } from "./fakes.js";
+import { fakeAssistant, APPROVER, APPROVER2, BOT, CHANNEL, fakeGitHub, fakeLog, fakeSlack, msgBody, output, reactionBody } from "./fakes.js";
 
 const registry = loadRegistry("registry.json");
 const settings = { channels: [CHANNEL] };
