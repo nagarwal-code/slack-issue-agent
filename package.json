@@ -7,14 +7,15 @@
   },
   "scripts": {
     "test": "vitest run",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "node node_modules/typescript-7/bin/tsc --noEmit",
     "eval": "node --env-file-if-exists=.env --import tsx evals/run.ts",
     "github:smoke": "node --env-file-if-exists=.env --import tsx scripts/github-smoke.ts",
     "start": "node --env-file-if-exists=.env --import tsx src/main.ts",
     "items": "node --env-file-if-exists=.env --import tsx src/cli/items.ts",
     "check:groq": "env -u GROQ_API_KEY node --env-file-if-exists=.env --import tsx scripts/check.ts groq",
     "check:slack": "node --env-file-if-exists=.env --import tsx scripts/check.ts slack",
-    "check:github": "node --env-file-if-exists=.env --import tsx scripts/check.ts github"
+    "check:github": "node --env-file-if-exists=.env --import tsx scripts/check.ts github",
+    "lint": "eslint ."
   },
   "type": "module",
   "private": "true",
@@ -27,12 +28,16 @@
     "@slack/socket-mode": "^3.2.0",
     "groq-sdk": "^1.6.0",
     "pino": "^10.4.0",
+    "tsx": "^4.23.15",
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@types/node": "^26.6.12",
-    "tsx": "^4.23.15",
-    "typescript": "^7.0.2",
+    "eslint": "^10.17.0",
+    "typescript": "npm:@typescript/typescript6@^6.0.2",
+    "typescript-7": "npm:typescript@^7.0.2",
+    "typescript-eslint": "^8.76.0",
     "vitest": "^5.1.2"
   }
 }

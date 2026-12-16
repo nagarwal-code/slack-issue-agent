@@ -11,7 +11,7 @@ export function parseCases(jsonl: string, registryKeys: string[]): EvalCase[] {
     try {
       c = EvalCase.parse(JSON.parse(raw));
     } catch (e) {
-      throw new Error(`line ${i + 1}: ${(e as Error).message}`);
+      throw new Error(`line ${i + 1}: ${(e as Error).message}`, { cause: e });
     }
     if (seen.has(c.id)) throw new Error(`line ${i + 1}: duplicate id ${c.id}`);
     seen.add(c.id);

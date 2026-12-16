@@ -103,7 +103,7 @@ describe("PersistFirstReceiver shutdown", () => {
   it("after stop() begins, a late event is not acked, so Slack redelivers it to the next instance", async () => {
     const client = Object.assign(new EventEmitter(), { start: async () => {}, disconnect: async () => {} });
     const order: string[] = [];
-    const receiver = new PersistFirstReceiver({ client, log: fakeLog(), persist: (b) => { order.push("persist"); return undefined; } });
+    const receiver = new PersistFirstReceiver({ client, log: fakeLog(), persist: (_b) => { order.push("persist"); return undefined; } });
     await receiver.stop();
     client.emit("slack_event", { type: "events_api", body: {}, ack: async () => { order.push("ack"); } });
     await new Promise((r) => setTimeout(r, 10));

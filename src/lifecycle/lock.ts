@@ -31,6 +31,7 @@ export function acquireLock(path: string, { pid = process.pid, isAlive = alive }
         }
         const holder = Number.parseInt(text, 10);
         // A lock naming our own pid is a leftover of a previous run (containers reuse pid 1), never a second instance.
+        // eslint-disable-next-line preserve-caught-error -- the EEXIST from link() is not the cause of "already running"
         if (Number.isInteger(holder) && holder > 0 && holder !== pid && isAlive(holder)) throw new Error(`already running (pid ${holder}); lock file ${path}`);
         // Dead pid or junk: replace it, once. Only if it is still the same file we judged stale (a narrow race remains
         // between this check and the removal; the single-instance guarantee is best effort against two simultaneous starts).
